@@ -1,6 +1,11 @@
 // =========================================================================
 // MERCAN BEKÇİSİ — ana oyun mantığı (giriş, ekonomi, yapay zekâ, UI, döngü)
 // Unity karşılığı: GameManager + PlayerController + HelperAI + UIManager
+// - Sıfır-GC nesne havuzları (280 çöp, 260 parçacık, 40 uçan yazı).
+// - Eğri/spiral vakum mıknatıs + yutma squash & stretch animasyonu.
+// - Fever (Turbo Akıntı) modu: 10 sn 2x mıknatıs, altın parlama, baloncuk izi.
+// - Mini Görev (Bounty) rozeti ve ilerleme kaydı (localStorage v3).
+// - Dokunsal titreşim (ses butonuna bağlı, throttle'lı).
 // =========================================================================
 import { SoundEngine } from "./audio.js";
 import { SaveManager } from "./storage.js";
@@ -24,7 +29,10 @@ boot();
 
 function startGame(cfg) {
   const S = cfg.settings, T = cfg.tuning, PL = T.player, MG = T.magnet, DA = T.dash, CB = T.combo, EC = T.economy, SP = T.spawn, ST = T.station, JO = T.joystick;
+  const FV = T.fever || { duration: 10, triggerCombo: 15, magnetMult: 2.0, speedMult: 1.18 };
   const WORLD = S.worldSize;
+  const MAX_PARTICLES = 260;
+  const MAX_FLOATS = 40;
 
   // ---------- durum ----------
   const save = new SaveManager(cfg);
@@ -34,20 +42,71 @@ function startGame(cfg) {
   const canvas = $("game");
   const renderer = new Renderer(canvas, cfg);
 
-  const player = { x: PL.startX, y: PL.startY, vx: 0, vy: 0, angle: -Math.PI / 2, dashEnergy: DA.max, dashTimer: 0, tailPhase: 0, zoom: 1 };
+  const player = {
+    x: PL.startX, y: PL.startY, vx: 0, vy: 0, angle: -Math.PI / 2,
+    dashEnergy: DA.max, dashTimer: 0, tailPhase: 0, zoom: 1, eatPulse: 0
+  };
   const view = { W: 0, H: 0, cx: 0, cy: 0, zoom: 1, camX: PL.startX, camY: PL.startY, topH: 70, bottomH: 150 };
   const mouse = { x: 0, y: 0, active: false, down: false };
   const touch = { id: null, active: false, ox: 0, oy: 0, x: 0, y: 0 };
   const keys = { left: false, right: false, up: false, down: false };
   const fx = { active: false, dx: 1, dy: 0, f: 0 };
 
-  let combo = 0, comboTimer = 0, time = 0;
-  let trashes = [], particles = [], floats = [], helpers = [];
+  let combo = 0, comboTimer = 0, feverTimer = 0, feverBubbleAcc = 0, time = 0;
+  let helpers = [];
   let uiDirty = true, uiTimer = 0, lastTap = 0, lastTapX = 0, lastTapY = 0;
   let activeTab = "upgrades", saveWarned = false;
+  let bountyFlashTimer = null;
+
+  // ---------- sıfır-GC havuzları ----------
+  const trashes = new Array(S.maxActiveTrash);
+  for (let i = 0; i < S.maxActiveTrash; i++) {
+    trashes[i] = {
+      def: cfg.trashTypes[0], x: 0, y: 0, rot: 0, bob: 0,
+      golden: false, lockFlash: 0, bounceCd: 0, claim: null,
+      gen: 0, pulling: false, pullTime: 0, pullShrink: 0, spinDir: 1
+    };
+  }
+  const particles = new Array(MAX_PARTICLES);
+  for (let i = 0; i < MAX_PARTICLES; i++) {
+    particles[i] = { x: 0, y: 0, vx: 0, vy: 0, r: 2, life: 0, color: "#fff" };
+  }
+  let particleCount = 0;
+
+  const floats = new Array(MAX_FLOATS);
+  for (let i = 0; i < MAX_FLOATS; i++) {
+    floats[i] = { x: 0, y: 0, text: "", color: "#a8ffea", life: 0 };
+  }
+  let floatCount = 0;
+
+  const _spawnPos = { x: 0, y: 0 };
+
+  function emitParticle(x, y, vx, vy, r, life, color) {
+    if (particleCount >= MAX_PARTICLES) return;
+    const p = particles[particleCount++];
+    p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.r = r; p.life = life; p.color = color;
+  }
+
+  function emitFloat(x, y, text, color, life = 0.9) {
+    let f;
+    if (floatCount < MAX_FLOATS) {
+      f = floats[floatCount++];
+    } else {
+      // En eski uçan yazıyı öne ezmeden kaydırıp son slota yaz (GC yok)
+      const first = floats[0];
+      for (let i = 1; i < MAX_FLOATS; i++) floats[i - 1] = floats[i];
+      floats[MAX_FLOATS - 1] = first;
+      f = first;
+    }
+    f.x = x; f.y = y; f.text = text; f.color = color; f.life = life;
+  }
 
   // ---------- türetilmiş değerler ----------
   const getBiome = () => cfg.biomes[state.currentBiome];
+  const getCleanProgress = () => {
+    const b = getBiome();
+    return Math.min(1, Math.max(0, state.biomeCollected[b.id] / Math.max(1, b.goal)));
+  };
   const getPlayerRadius = () => PL.baseRadius + (state.upgrades.tier - 1) * PL.radiusPerTier;
   const getSpeed = () => PL.baseSpeed + (state.upgrades.speed - 1) * PL.speedPerLevel;
   const getMagnetRange = () => MG.baseRange + (state.upgrades.magnet - 1) * MG.perLevel;
@@ -58,21 +117,33 @@ function startGame(cfg) {
   const canPrestige = () => state.biomeCollected[0] >= cfg.biomes[0].goal;
 
   // =======================================================================
-  // ÇÖP DOĞURMA
+  // ÇÖP TÜRÜ ÖNBELLEĞİ & DOĞURMA (sıfır-GC)
   // =======================================================================
+  let _poolKey = "";
+  let _poolInBiome = [];
+  let _poolEatable = [];
+  let _poolTopLower = [];
+
+  function ensureTrashDefPool() {
+    const key = state.currentBiome + "|" + state.upgrades.tier;
+    if (_poolKey === key) return;
+    _poolKey = key;
+    const b = getBiome(), pt = state.upgrades.tier;
+    _poolInBiome = cfg.trashTypes.filter(t => t.tier >= b.minTier && t.tier <= b.maxTier);
+    _poolEatable = _poolInBiome.filter(t => t.tier <= pt);
+    const lower = cfg.trashTypes.filter(t => t.tier <= pt);
+    const top = lower.reduce((m, t) => Math.max(m, t.tier), 1);
+    _poolTopLower = lower.filter(t => t.tier === top);
+  }
+
   /** Bölgenin çöp havuzu; oyuncunun seviyesi hiç yenebilir çöp bırakmıyorsa takılmayı önler. */
   function pickTrashDef() {
-    const b = getBiome(), pt = state.upgrades.tier;
-    const inBiome = cfg.trashTypes.filter(t => t.tier >= b.minTier && t.tier <= b.maxTier);
-    const eatable = inBiome.filter(t => t.tier <= pt);
+    ensureTrashDefPool();
     let pool;
-    if (eatable.length) {
-      pool = Math.random() < SP.eatableBias ? eatable : inBiome;
+    if (_poolEatable.length) {
+      pool = Math.random() < SP.eatableBias ? _poolEatable : _poolInBiome;
     } else {
-      // Bu bölge şu anki çenene fazla büyük: en büyük yenebilir kademeden "yüzey çöpü" karıştır
-      const lower = cfg.trashTypes.filter(t => t.tier <= pt);
-      const top = lower.reduce((m, t) => Math.max(m, t.tier), 1);
-      pool = Math.random() < 0.6 ? lower.filter(t => t.tier === top) : inBiome;
+      pool = Math.random() < 0.6 ? _poolTopLower : _poolInBiome;
     }
     return pool[Math.floor(Math.random() * pool.length)] || cfg.trashTypes[0];
   }
@@ -89,55 +160,128 @@ function startGame(cfg) {
       const d = minR + Math.sqrt(Math.random()) * (maxR - minR);
       const x = player.x + Math.cos(a) * d;
       const y = player.y + Math.sin(a) * d;
-      if (Math.abs(x) <= lim && Math.abs(y) <= lim) return { x, y };
+      if (Math.abs(x) <= lim && Math.abs(y) <= lim) {
+        _spawnPos.x = x; _spawnPos.y = y;
+        return _spawnPos;
+      }
     }
     // Kenardaysa dünya merkezine doğru yakında doğur
     const a = Math.atan2(-player.y, -player.x) + (Math.random() - 0.5) * 1.6;
     const d = minR + Math.random() * (maxR - minR);
-    return {
-      x: Math.max(-lim, Math.min(lim, player.x + Math.cos(a) * d)),
-      y: Math.max(-lim, Math.min(lim, player.y + Math.sin(a) * d))
-    };
+    _spawnPos.x = Math.max(-lim, Math.min(lim, player.x + Math.cos(a) * d));
+    _spawnPos.y = Math.max(-lim, Math.min(lim, player.y + Math.sin(a) * d));
+    return _spawnPos;
   }
 
-  function spawnTrash(near = true) {
-    const def = pickTrashDef(), lim = WORLD * 0.46;
-    let x = 0, y = 0;
+  function respawnTrashSlot(t, near = true, minR = SP.nearMin, maxR = SP.nearMax) {
+    const lim = WORLD * 0.46;
+    t.def = pickTrashDef();
     if (near) {
-      ({ x, y } = pickSpawnNear(SP.nearMin, SP.nearMax));
+      const p = pickSpawnNear(minR, maxR);
+      t.x = p.x; t.y = p.y;
     } else {
-      x = (Math.random() * 2 - 1) * lim;
-      y = (Math.random() * 2 - 1) * lim;
+      t.x = (Math.random() * 2 - 1) * lim;
+      t.y = (Math.random() * 2 - 1) * lim;
     }
-    trashes.push({
-      def, x, y, rot: Math.random() * Math.PI * 2, bob: Math.random() * Math.PI * 2,
-      golden: Math.random() < EC.goldenChance, lockFlash: 0, bounceCd: 0, dead: false, claim: null
-    });
+    t.rot = Math.random() * Math.PI * 2;
+    t.bob = Math.random() * Math.PI * 2;
+    t.golden = Math.random() < EC.goldenChance;
+    t.lockFlash = 0;
+    t.bounceCd = 0;
+    t.claim = null;
+    t.gen++;
+    t.pulling = false;
+    t.pullTime = 0;
+    t.pullShrink = 0;
+    t.spinDir = Math.random() < 0.5 ? -1 : 1;
   }
 
   function refillTrashes(reset = false) {
-    if (reset) {
-      trashes = [];
-      // Başlangıçta ekranın hemen içi ve çevresi yoğun çöp kümesiyle dolsun
-      const startN = Math.min(S.maxActiveTrash, SP.startNear);
-      for (let i = 0; i < startN; i++) {
-        spawnTrash(true);
-        const t = trashes[trashes.length - 1];
-        const p = pickSpawnNear(85, SP.nearMax);
-        t.x = p.x; t.y = p.y;
+    _poolKey = "";
+    ensureTrashDefPool();
+    const startN = reset ? Math.min(S.maxActiveTrash, SP.startNear) : 0;
+    for (let i = 0; i < S.maxActiveTrash; i++) {
+      if (i < startN) {
+        respawnTrashSlot(trashes[i], true, 85, SP.nearMax);
+      } else {
+        const midRing = Math.random() < 0.72;
+        respawnTrashSlot(trashes[i], midRing, SP.nearMin, SP.nearMax * 1.45);
       }
     }
-    // Kalan çöplerin büyük bölümü görüş çevresinin orta halkasında, geri kalanı dünyada
-    while (trashes.length < S.maxActiveTrash) {
-      const midRing = Math.random() < 0.72;
-      spawnTrash(midRing);
-      if (midRing) {
-        const t = trashes[trashes.length - 1];
-        const p = pickSpawnNear(SP.nearMin, SP.nearMax * 1.45);
-        t.x = p.x; t.y = p.y;
+    for (const h of helpers) { h.target = null; h.targetGen = -1; }
+  }
+
+  // =======================================================================
+  // MİNİ GÖREVLER (BOUNTY)
+  // =======================================================================
+  function isTrashInCurrentBiome(id) {
+    const b = getBiome();
+    const def = cfg.trashTypes.find(x => x.id === id);
+    return !!def && def.tier >= b.minTier && def.tier <= b.maxTier && def.tier <= state.upgrades.tier;
+  }
+
+  function makeBounty(prevKind = "") {
+    const b = getBiome();
+    const mult = b.mult * (1 + Math.min(10, state.bountyDone || 0) * 0.12);
+    const scaleReward = base => Math.max(50, Math.round((base * mult) / 10) * 10);
+
+    // İlk görev oyuncu için hemen anlaşılır ve tatlı bir başlangıç olsun
+    if ((state.bountyDone || 0) === 0 && !prevKind) {
+      if (state.currentBiome === 0) {
+        return { kind: "collect_type", targetId: "cap", label: "15 Şişe Kapağı topla", goal: 15, progress: 0, reward: scaleReward(120) };
       }
     }
-    for (const h of helpers) h.target = null;
+
+    const candidates = ["collect_type", "current_time", "collect_any", "dash_count", "golden", "fever"]
+      .filter(k => k !== prevKind);
+    const kind = candidates[Math.floor(Math.random() * candidates.length)];
+
+    if (kind === "collect_type") {
+      ensureTrashDefPool();
+      const pool = _poolEatable.length ? _poolEatable : _poolTopLower;
+      const def = pool[Math.floor(Math.random() * pool.length)] || cfg.trashTypes[0];
+      const goal = def.id === "micro" ? 20 : 15;
+      return { kind, targetId: def.id, label: `${goal} ${def.name} topla`, goal, progress: 0, reward: scaleReward(def.id === "micro" ? 110 : 120) };
+    }
+    if (kind === "current_time") {
+      return { kind, targetId: "", label: "Akıntıda 15 sn süzül", goal: 15, progress: 0, reward: scaleReward(200) };
+    }
+    if (kind === "dash_count") {
+      return { kind, targetId: "", label: "6 kez Dash yap", goal: 6, progress: 0, reward: scaleReward(130) };
+    }
+    if (kind === "golden") {
+      return { kind, targetId: "", label: "1 Altın Atık yakala", goal: 1, progress: 0, reward: scaleReward(220) };
+    }
+    if (kind === "fever") {
+      return { kind, targetId: "", label: "Turbo Akıntı başlat", goal: 1, progress: 0, reward: scaleReward(250) };
+    }
+    return { kind: "collect_any", targetId: "", label: "35 atık temizle", goal: 35, progress: 0, reward: scaleReward(150) };
+  }
+
+  function ensureBounty() {
+    if (!state.bounty || (state.bounty.kind === "collect_type" && !isTrashInCurrentBiome(state.bounty.targetId))) {
+      state.bounty = makeBounty();
+    }
+  }
+
+  function advanceBounty(kind, amount, targetId = "") {
+    const bo = state.bounty;
+    if (!bo || bo.kind !== kind) return;
+    if (kind === "collect_type" && bo.targetId !== targetId) return;
+    bo.progress = Math.min(bo.goal, bo.progress + amount);
+    if (bo.progress >= bo.goal) {
+      const reward = bo.reward;
+      state.shells += reward;
+      state.bountyDone = (state.bountyDone || 0) + 1;
+      sfx.playBounty();
+      showToast(`🎯 Görev Tamam! +${formatNum(reward)} 🐚`);
+      dom.bountyBadge.classList.add("done");
+      clearTimeout(bountyFlashTimer);
+      bountyFlashTimer = setTimeout(() => dom.bountyBadge.classList.remove("done"), 900);
+      state.bounty = makeBounty(kind);
+      save.save(state);
+    }
+    uiDirty = true;
   }
 
   // =======================================================================
@@ -147,7 +291,7 @@ function startGame(cfg) {
     return {
       def, x: player.x + (Math.random() - 0.5) * 160, y: player.y + (Math.random() - 0.5) * 160,
       angle: Math.random() * Math.PI * 2, phase: Math.random() * Math.PI * 2,
-      seed: (i * 0.37) % 1, idle: Math.random() * Math.PI * 2, target: null
+      seed: (i * 0.37) % 1, idle: Math.random() * Math.PI * 2, target: null, targetGen: -1
     };
   }
   /** Mevcut dostları koru, yalnızca fark kadar ekle/çıkar (satın alımda hepsi ışınlanmasın). */
@@ -158,65 +302,105 @@ function startGame(cfg) {
       for (let i = 0; i < want; i++) next.push(have[i] || makeHelper(def, next.length));
     }
     helpers = next;
-    for (const t of trashes) t.claim = null;
-    for (const h of helpers) h.target = null;
+    for (let i = 0; i < trashes.length; i++) trashes[i].claim = null;
+    for (const h of helpers) { h.target = null; h.targetGen = -1; }
   }
   function pickHelperTarget(h) {
     let best = null, bd = Infinity, free = null, fd = Infinity;
-    for (const t of trashes) {
+    for (let i = 0; i < trashes.length; i++) {
+      const t = trashes[i];
       if (t.def.tier > h.def.maxTier) continue;
-      const d = (t.x - h.x) ** 2 + (t.y - h.y) ** 2;
+      const dx = t.x - h.x, dy = t.y - h.y;
+      const d = dx * dx + dy * dy;
       if (d < bd) { bd = d; best = t; }
-      const taken = t.claim && t.claim !== h && t.claim.target === t;
+      const taken = t.claim && t.claim !== h && t.claim.target === t && t.claim.targetGen === t.gen;
       if (!taken && d < fd) { fd = d; free = t; }
     }
-    const pick = free || best; // herkes aynı çöpe yığılmasın; boşta çöp yoksa en yakına git
+    const pick = free || best;
     if (pick) pick.claim = h;
     return pick;
   }
 
   // =======================================================================
-  // TOPLAMA & EKONOMİ
+  // TOPLAMA, FEVER & EKONOMİ
   // =======================================================================
   function collectTrash(t, byHelper) {
-    const idx = trashes.indexOf(t);
-    if (idx === -1) return;
-    t.dead = true;
-    const goldenMult = t.golden ? EC.goldenMultiplier : 1;
-    if (!byHelper) { combo = Math.min(combo + 1, CB.max); comboTimer = CB.window; }
+    const def = t.def, tx = t.x, ty = t.y, wasGolden = t.golden;
+    const goldenMult = wasGolden ? EC.goldenMultiplier : 1;
+
+    if (!byHelper) {
+      combo = Math.min(combo + 1, CB.max);
+      comboTimer = CB.window;
+      player.eatPulse = 1.0;
+
+      if (feverTimer <= 0 && combo >= FV.triggerCombo) {
+        feverTimer = FV.duration;
+        feverBubbleAcc = 0;
+        sfx.playFever();
+        showToast("🔥 TURBO AKINTI! 10 sn 2x Mıknatıs!");
+        advanceBounty("fever", 1);
+      }
+    }
+
     const comboMult = byHelper ? 1 : 1 + combo * CB.bonusPerStack;
-    const gain = Math.max(1, Math.round(t.def.value * getValueMult() * goldenMult * comboMult));
-    state.shells += gain; state.totalCollected++; state.runCollected++;
+    const gain = Math.max(1, Math.round(def.value * getValueMult() * goldenMult * comboMult));
+    state.shells += gain;
+    state.totalCollected++;
+    state.runCollected++;
+
     const bi = state.currentBiome, goal = getBiome().goal;
     state.biomeCollected[bi]++;
-    if (state.biomeCollected[bi] === goal) showToast(`🌊 ${getBiome().name} temizlendi!` + (bi === 0 ? " Büyük Akıntı hazır." : ""));
+    if (state.biomeCollected[bi] === goal) {
+      showToast(`🌊 ${getBiome().name} temizlendi!` + (bi === 0 ? " Büyük Akıntı hazır." : ""));
+    }
+
     if (!byHelper) {
       player.dashEnergy = Math.min(DA.max, player.dashEnergy + DA.gainBase + state.upgrades.dash * DA.gainPerLevel);
-      if (t.golden) sfx.playGolden(); else sfx.playPop(combo);
+      if (wasGolden) {
+        sfx.playGolden();
+        sfx.vibrate([12, 24, 16], 0);
+      } else {
+        sfx.playPop(combo);
+        sfx.vibrate(12);
+      }
+      advanceBounty("collect_any", 1);
+      advanceBounty("collect_type", 1, def.id);
+      if (wasGolden) advanceBounty("golden", 1);
     }
-    if (floats.length > 40) floats.shift();
-    floats.push({ x: t.x, y: t.y - 8, text: (t.golden ? "✨ +" : "+") + formatNum(gain), color: t.golden ? "#ffd166" : "#a8ffea", life: 0.9 });
-    const n = t.golden ? 12 : byHelper ? 3 : 6;
-    for (let i = 0; i < n && particles.length < 260; i++) {
+
+    emitFloat(tx, ty - 8, (wasGolden ? "✨ +" : "+") + formatNum(gain), wasGolden ? "#ffd166" : "#a8ffea", 0.9);
+    const n = wasGolden ? 12 : byHelper ? 3 : 6;
+    const pCol = wasGolden ? "#ffd166" : def.color;
+    for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
-      particles.push({ x: t.x, y: t.y, vx: Math.cos(a) * (40 + Math.random() * 80), vy: Math.sin(a) * (40 + Math.random() * 80), r: 2.5 + Math.random() * 3.5, life: 0.45, color: t.golden ? "#ffd166" : t.def.color });
+      const sp = 40 + Math.random() * 80;
+      emitParticle(tx, ty, Math.cos(a) * sp, Math.sin(a) * sp, 2.5 + Math.random() * 3.5, 0.45, pCol);
     }
-    trashes.splice(idx, 1);
-    spawnTrash(true);
+
+    // Sıfır-GC: slot yerinde yeni çöple yenilenir (splice/push yok)
+    respawnTrashSlot(t, true);
     uiDirty = true;
   }
 
   function tryDash() {
     if (player.dashEnergy < DA.cost || player.dashTimer > 0) return;
-    player.dashEnergy -= DA.cost; player.dashTimer = DA.duration; sfx.playDash();
+    player.dashEnergy -= DA.cost;
+    player.dashTimer = DA.duration;
+    sfx.playDash();
+    sfx.vibrate(16, 40);
+    advanceBounty("dash_count", 1);
     const pr = getPlayerRadius();
     for (let i = 0; i < 10; i++) {
-      particles.push({
-        x: player.x - Math.cos(player.angle) * pr, y: player.y - Math.sin(player.angle) * pr,
-        vx: -Math.cos(player.angle) * (80 + Math.random() * 120) + (Math.random() - 0.5) * 60,
-        vy: -Math.sin(player.angle) * (80 + Math.random() * 120) + (Math.random() - 0.5) * 60,
-        r: 3 + Math.random() * 5, life: 0.55, color: "#bff6ff"
-      });
+      const sp = 80 + Math.random() * 120;
+      emitParticle(
+        player.x - Math.cos(player.angle) * pr,
+        player.y - Math.sin(player.angle) * pr,
+        -Math.cos(player.angle) * sp + (Math.random() - 0.5) * 60,
+        -Math.sin(player.angle) * sp + (Math.random() - 0.5) * 60,
+        3 + Math.random() * 5,
+        0.55,
+        feverTimer > 0 ? "#ffe066" : "#bff6ff"
+      );
     }
   }
 
@@ -229,7 +413,9 @@ function startGame(cfg) {
     const cost = getUpgradeCost(u);
     if (state.shells < cost) return;
     state.shells -= cost; state.upgrades[id]++;
+    if (id === "tier") _poolKey = "";
     sfx.playBuy();
+    sfx.vibrate([12, 24, 16], 0);
     showToast(id === "tier" ? `Tebrikler! Artık Tier ${state.upgrades.tier} çöpler açık!` : `${u.name} Lv ${state.upgrades[id]} oldu!`);
     save.save(state); refreshAll();
   }
@@ -240,6 +426,7 @@ function startGame(cfg) {
     if (state.shells < cost) return;
     state.shells -= cost; state.helpers[id]++;
     syncHelperEntities(); sfx.playBuy();
+    sfx.vibrate([12, 24, 16], 0);
     showToast(`${h.name} sürüye katıldı!`);
     save.save(state); refreshAll();
   }
@@ -251,9 +438,13 @@ function startGame(cfg) {
       showToast(`${b.name} bölgesine geçildi!`);
     } else if (state.shells >= b.unlockCost) {
       state.shells -= b.unlockCost; state.unlockedBiomes[id] = true; state.currentBiome = id;
-      sfx.playBuy(); showToast(`Yeni bölge açıldı: ${b.name}!`);
+      sfx.playBuy(); sfx.vibrate([12, 24, 16], 0);
+      showToast(`Yeni bölge açıldı: ${b.name}!`);
     } else return;
-    refillTrashes(true); renderer.setBiome(b);
+    _poolKey = "";
+    ensureBounty();
+    refillTrashes(true);
+    renderer.setBiome(b);
     save.save(state); refreshAll();
   }
   function doPrestige() {
@@ -269,13 +460,16 @@ function startGame(cfg) {
   }
   /** Durum değiştikten sonra dünyayı baştan kurar (prestij / sıfırlama). */
   function resetWorld() {
-    player.x = PL.startX; player.y = PL.startY; player.vx = player.vy = 0; player.dashEnergy = DA.max; player.dashTimer = 0;
-    combo = 0; comboTimer = 0; particles = []; floats = []; helpers = [];
+    player.x = PL.startX; player.y = PL.startY; player.vx = player.vy = 0;
+    player.dashEnergy = DA.max; player.dashTimer = 0; player.eatPulse = 0;
+    combo = 0; comboTimer = 0; feverTimer = 0; feverBubbleAcc = 0;
+    particleCount = 0; floatCount = 0; helpers = []; _poolKey = "";
+    ensureBounty();
     syncHelperEntities(); refillTrashes(true);
     renderer.setBiome(getBiome());
     sfx.setMuted(state.settings.muted);
     $("audioBtn").textContent = state.settings.muted ? "🔇" : "🔊";
-    buildShop(); updateHUD();
+    buildShop(); updateHUD(); updateStatusBars();
   }
 
   // =======================================================================
@@ -284,8 +478,10 @@ function startGame(cfg) {
   const dom = {
     shells: $("shells"), pearlWrap: $("pearlWrap"), pearls: $("pearls"), pearlBonus: $("pearlBonus"),
     biomeName: $("biomeName"), biomePct: $("biomePct"), biomeBar: $("biomeBar"), subMeta: $("subMeta"),
-    dashBar: $("dashBar"), dashBtn: $("dashBtn"), comboBadge: $("comboBadge"), toast: $("toast"),
-    panel: $("shopPanel"), tabs: $("tabsBar"), hudTop: $("hudTop"), hudBottom: $("hudBottom")
+    dashBar: $("dashBar"), dashBtn: $("dashBtn"),
+    bountyBadge: $("bountyBadge"), bountyText: $("bountyText"), bountyFill: $("bountyFill"),
+    comboBadge: $("comboBadge"), comboText: $("comboText"), comboFill: $("comboFill"),
+    toast: $("toast"), panel: $("shopPanel"), tabs: $("tabsBar"), hudTop: $("hudTop"), hudBottom: $("hudBottom")
   };
   const cache = {};
   const setText = (k, el, v) => { if (cache[k] !== v) { cache[k] = v; el.textContent = v; } };
@@ -317,16 +513,36 @@ function startGame(cfg) {
     if (cache.pw !== showPearls) { cache.pw = showPearls; dom.pearlWrap.hidden = !showPearls; }
     setText("pearls", dom.pearls, String(state.pearls));
     setText("pbonus", dom.pearlBonus, String(Math.round(state.pearls * EC.pearlBonus * 100)));
-    const comboOn = combo > 1 && comboTimer > 0;
-    if (comboOn) setText("combo", dom.comboBadge, `x${(1 + combo * CB.bonusPerStack).toFixed(2)} KOMBO`);
-    if (cache.comboOn !== comboOn) { cache.comboOn = comboOn; dom.comboBadge.classList.toggle("active", comboOn); }
+
+    ensureBounty();
+    const bo = state.bounty;
+    const progShow = bo.kind === "current_time" ? bo.progress.toFixed(0) : Math.floor(bo.progress);
+    const boText = `🎯 ${bo.label} (${progShow}/${bo.goal}) → +${formatNum(bo.reward)} 🐚`;
+    setText("bountyText", dom.bountyText, boText);
+    const boPct = Math.min(100, Math.round((bo.progress / Math.max(1, bo.goal)) * 100));
+    if (cache.boPct !== boPct) { cache.boPct = boPct; dom.bountyFill.style.width = boPct + "%"; }
   }
 
-  function updateDashUI() {
+  function updateStatusBars() {
     const pct = Math.round((player.dashEnergy / DA.max) * 100);
     if (cache.dash !== pct) { cache.dash = pct; dom.dashBar.style.width = pct + "%"; }
     const ready = player.dashEnergy >= DA.cost;
     if (cache.ready !== ready) { cache.ready = ready; dom.dashBtn.classList.toggle("ready", ready); }
+
+    const feverOn = feverTimer > 0;
+    const comboOn = feverOn || (combo > 1 && comboTimer > 0);
+    if (cache.comboOn !== comboOn) { cache.comboOn = comboOn; dom.comboBadge.classList.toggle("active", comboOn); }
+    if (cache.feverOn !== feverOn) { cache.feverOn = feverOn; dom.comboBadge.classList.toggle("fever", feverOn); }
+
+    if (feverOn) {
+      setText("combo", dom.comboText, `🔥 TURBO AKINTI • ${feverTimer.toFixed(1)}s • 2x MIKNATIS`);
+      const fp = Math.max(0, Math.min(100, Math.round((feverTimer / FV.duration) * 100)));
+      if (cache.cFill !== fp) { cache.cFill = fp; dom.comboFill.style.width = fp + "%"; }
+    } else if (comboOn) {
+      setText("combo", dom.comboText, `x${(1 + combo * CB.bonusPerStack).toFixed(2)} KOMBO • ${combo}/${FV.triggerCombo}`);
+      const cp = Math.max(0, Math.min(100, Math.round((combo / FV.triggerCombo) * 100)));
+      if (cache.cFill !== cp) { cache.cFill = cp; dom.comboFill.style.width = cp + "%"; }
+    }
   }
 
   // ---- mağaza: kartlar bir kez kurulur, sadece değişen alanlar güncellenir ----
@@ -379,7 +595,7 @@ function startGame(cfg) {
     refreshShop();
   }
   const refreshShop = () => { for (const c of cards) c.update(); };
-  function refreshAll() { updateHUD(); refreshShop(); uiDirty = false; }
+  function refreshAll() { updateHUD(); refreshShop(); updateStatusBars(); uiDirty = false; }
 
   document.querySelectorAll("[data-tab]").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -411,8 +627,8 @@ function startGame(cfg) {
     const tr = dom.hudTop.getBoundingClientRect(), br = dom.hudBottom.getBoundingClientRect();
     view.topH = tr.bottom; view.bottomH = Math.max(0, view.H - br.top);
     document.documentElement.style.setProperty("--top-h", Math.ceil(tr.bottom) + "px");
-    let top = view.topH + 6, bottom = view.H - view.bottomH - 6;
-    if (bottom - top < view.H * 0.3) { top = 0; bottom = view.H; } // HUD ekranı yutarsa tam ekran ortala
+    let top = view.topH + 26, bottom = view.H - view.bottomH - 6;
+    if (bottom - top < view.H * 0.3) { top = 0; bottom = view.H; }
     view.cx = view.W / 2; view.cy = (top + bottom) / 2;
   }
   function resize() {
@@ -438,7 +654,6 @@ function startGame(cfg) {
       touch.id = e.pointerId; touch.active = true;
       touch.ox = touch.x = e.clientX; touch.oy = touch.y = e.clientY;
       const now = performance.now();
-      // çift dokunuş = dash (tek dokunuş artık dash harcamaz)
       if (now - lastTap < JO.doubleTapMs && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 60) { tryDash(); lastTap = 0; }
       else { lastTap = now; lastTapX = e.clientX; lastTapY = e.clientY; }
     } else {
@@ -470,17 +685,22 @@ function startGame(cfg) {
   });
   window.addEventListener("keyup", e => { if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false; });
 
+  const _intent = { x: 0, y: 0, f: 0 };
   /** Hareket niyeti: {x,y,f} (birim yön + 0..1 şiddet) veya null. */
   function getIntent() {
     const kx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), ky = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
-    if (kx || ky) { const n = Math.hypot(kx, ky); return { x: kx / n, y: ky / n, f: 1 }; }
+    if (kx || ky) { const n = Math.hypot(kx, ky); _intent.x = kx / n; _intent.y = ky / n; _intent.f = 1; return _intent; }
     if (touch.active) {
       let dx = touch.x - touch.ox, dy = touch.y - touch.oy, d = Math.hypot(dx, dy);
-      if (d > JO.radius * 1.5) { // joystick merkezi parmağı takip eder (kayan joystick)
+      if (d > JO.radius * 1.5) {
         const k = (d - JO.radius * 1.5) / d; touch.ox += dx * k; touch.oy += dy * k;
         dx = touch.x - touch.ox; dy = touch.y - touch.oy; d = Math.hypot(dx, dy);
       }
-      if (d > JO.deadzone) return { x: dx / d, y: dy / d, f: Math.min(1, (d - JO.deadzone) / (JO.radius - JO.deadzone)) };
+      if (d > JO.deadzone) {
+        _intent.x = dx / d; _intent.y = dy / d;
+        _intent.f = Math.min(1, (d - JO.deadzone) / (JO.radius - JO.deadzone));
+        return _intent;
+      }
       return null;
     }
     if (mouse.active) {
@@ -488,7 +708,7 @@ function startGame(cfg) {
       const wx = pt ? pt.x : view.camX + (mouse.x - view.cx) / player.zoom;
       const wy = pt ? pt.y : view.camY + (mouse.y - view.cy) / player.zoom;
       const dx = wx - player.x, dy = wy - player.y, d = Math.hypot(dx, dy);
-      if (d > 8) return { x: dx / d, y: dy / d, f: Math.min(1, d / 90) };
+      if (d > 8) { _intent.x = dx / d; _intent.y = dy / d; _intent.f = Math.min(1, d / 90); return _intent; }
     }
     return null;
   }
@@ -507,9 +727,43 @@ function startGame(cfg) {
       const proj = px * c.dx + py * c.dy, perp = Math.abs(-px * c.dy + py * c.dx);
       if (proj >= 0 && proj <= c.len && perp <= c.width * 0.55) { curX += c.dx * PL.currentForce; curY += c.dy * PL.currentForce; inCurrent = true; }
     }
+    if (inCurrent) advanceBounty("current_time", dt);
+
+    // fever (Turbo Akıntı)
+    const feverOn = feverTimer > 0;
+    if (feverOn) {
+      feverTimer -= dt;
+      comboTimer = CB.window;
+      feverBubbleAcc += dt;
+      if (feverBubbleAcc >= 0.032) {
+        feverBubbleAcc = 0;
+        const pr = getPlayerRadius();
+        const backX = player.x - Math.cos(player.angle) * pr * 1.1;
+        const backY = player.y - Math.sin(player.angle) * pr * 1.1;
+        emitParticle(
+          backX + (Math.random() - 0.5) * 18,
+          backY + (Math.random() - 0.5) * 18,
+          -Math.cos(player.angle) * (40 + Math.random() * 55) + (Math.random() - 0.5) * 40,
+          -Math.sin(player.angle) * (40 + Math.random() * 55) + (Math.random() - 0.5) * 40,
+          2.6 + Math.random() * 3.8,
+          0.48,
+          Math.random() < 0.62 ? "#ffe066" : "#8ef6ff"
+        );
+      }
+      if (feverTimer <= 0) {
+        feverTimer = 0;
+        combo = 0;
+        comboTimer = 0;
+        uiDirty = true;
+      }
+    } else if (comboTimer > 0) {
+      comboTimer -= dt;
+      if (comboTimer <= 0) { combo = 0; uiDirty = true; }
+    }
 
     // hareket
-    const intent = getIntent(), dashing = player.dashTimer > 0, spd = getSpeed() * (dashing ? PL.dashSpeedMult : 1);
+    const intent = getIntent(), dashing = player.dashTimer > 0;
+    const spd = getSpeed() * (dashing ? PL.dashSpeedMult : 1) * (feverTimer > 0 ? FV.speedMult : 1);
     let tvx = 0, tvy = 0;
     if (intent) {
       tvx = intent.x * spd * intent.f; tvy = intent.y * spd * intent.f; player.angle = Math.atan2(intent.y, intent.x);
@@ -522,46 +776,72 @@ function startGame(cfg) {
     player.x = Math.max(-lim, Math.min(lim, player.x)); player.y = Math.max(-lim, Math.min(lim, player.y));
 
     if (dashing) player.dashTimer -= dt;
+    if (player.eatPulse > 0) player.eatPulse = Math.max(0, player.eatPulse - dt * 6.5);
     let regen = DA.baseRegen + state.upgrades.dash * DA.regenPerLevel;
-    if (Math.hypot(player.x - ST.x, player.y - ST.y) < ST.radius) regen += ST.dashRefillPerSecond; // geri dönüşüm istasyonu
+    if (Math.hypot(player.x - ST.x, player.y - ST.y) < ST.radius) regen += ST.dashRefillPerSecond;
     player.dashEnergy = Math.min(DA.max, player.dashEnergy + regen * dt);
-    player.tailPhase += dt * (6 + Math.hypot(player.vx, player.vy) * 0.032);
+    player.tailPhase += dt * (5.5 + Math.hypot(player.vx, player.vy) * 0.036);
 
     // kamera
-    const targetZoom = dashing || inCurrent ? 0.86 : 1 - (state.upgrades.tier - 1) * PL.zoomPerTier;
+    const targetZoom = dashing || inCurrent ? 0.85 : feverTimer > 0 ? 0.88 : 1 - (state.upgrades.tier - 1) * PL.zoomPerTier;
     player.zoom += (targetZoom - player.zoom) * Math.min(1, dt * 3.5);
     view.zoom = player.zoom;
     view.camX += (player.x - view.camX) * Math.min(1, dt * 6);
     view.camY += (player.y - view.camY) * Math.min(1, dt * 6);
 
-    if (comboTimer > 0) { comboTimer -= dt; if (comboTimer <= 0) { combo = 0; uiDirty = true; } }
-
     // yön göstergesi (dokunma / fare basılı)
     fx.active = !!intent && (touch.active || mouse.down);
     if (intent) { fx.dx = intent.x; fx.dy = intent.y; fx.f = intent.f; }
 
-    // çöp etkileşimi + mıknatıs + çok uzak çöpleri görüş çevresine geri taşıma
-    const pr = getPlayerRadius(), mag = getMagnetRange(), tier = state.upgrades.tier;
-    const despawnDist = SP.despawnDist || 1050;
+    // çöp etkileşimi + eğri/spiral vakum mıknatıs + uzak çöp geri taşıma
+    const pr = getPlayerRadius();
+    const effMag = getMagnetRange() * (feverTimer > 0 ? FV.magnetMult : 1);
+    const tier = state.upgrades.tier;
+    const mouthX = player.x + Math.cos(player.angle) * pr * 0.55;
+    const mouthY = player.y + Math.sin(player.angle) * pr * 0.55;
+    const despawnDist = SP.despawnDist || 880;
     let recycled = 0;
-    for (let i = trashes.length - 1; i >= 0; i--) {
+
+    for (let i = 0; i < trashes.length; i++) {
       const t = trashes[i];
       if (t.lockFlash > 0) t.lockFlash -= dt;
       if (t.bounceCd > 0) t.bounceCd -= dt;
-      const dx = player.x - t.x, dy = player.y - t.y, d = Math.hypot(dx, dy) || 0.001;
-      if (d > despawnDist && recycled < 4 && (!t.claim || t.claim.target !== t)) {
-        const p = pickSpawnNear(SP.nearMin, SP.nearMax);
-        t.x = p.x; t.y = p.y; t.def = pickTrashDef();
-        t.golden = Math.random() < EC.goldenChance;
-        t.lockFlash = 0; t.bounceCd = 0; t.claim = null;
+      const dx = player.x - t.x, dy = player.y - t.y;
+      const d = Math.hypot(dx, dy) || 0.001;
+
+      if (d > despawnDist && recycled < 4 && (!t.claim || t.claim.target !== t || t.claim.targetGen !== t.gen)) {
+        respawnTrashSlot(t, true, SP.nearMin, SP.nearMax);
         recycled++;
         continue;
       }
+
       const canEat = t.def.tier <= tier;
-      if (canEat && d < mag + pr) { t.x += (dx / d) * MG.pullSpeed * dt; t.y += (dy / d) * MG.pullSpeed * dt; }
-      if (d < pr + t.def.radius * 0.72) {
-        if (canEat) collectTrash(t, false);
-        else if (t.bounceCd <= 0) { // titreme olmasın: bekleme süreli geri tepme
+      const mdx = mouthX - t.x, mdy = mouthY - t.y;
+      const dm = Math.hypot(mdx, mdy) || 0.001;
+
+      if (canEat && d < effMag + pr) {
+        t.pulling = true;
+        t.pullTime += dt;
+        const nx = mdx / dm, ny = mdy / dm;
+        const tx = -ny * t.spinDir, ty = nx * t.spinDir;
+        const closeness = 1 - Math.min(1, dm / (effMag + pr));
+        const radialSpd = MG.pullSpeed * (1.05 + closeness * 1.55) * (feverTimer > 0 ? 1.35 : 1);
+        const swirl = (1 - closeness) * 0.72;
+        t.x += (nx + tx * swirl) * radialSpd * dt;
+        t.y += (ny + ty * swirl) * radialSpd * dt;
+        t.rot += dt * (4 + closeness * 9) * t.spinDir;
+        t.pullShrink = closeness * closeness;
+      } else if (t.pulling) {
+        t.pulling = false;
+        t.pullTime = 0;
+        t.pullShrink = 0;
+      }
+
+      if (d < pr + t.def.radius * 0.72 || (canEat && dm < pr * 0.85 + t.def.radius * 0.55)) {
+        if (canEat) {
+          collectTrash(t, false);
+          continue;
+        } else if (t.bounceCd <= 0) {
           t.lockFlash = 0.6; t.bounceCd = 0.3;
           player.vx -= (dx / d) * 180; player.vy -= (dy / d) * 180;
         }
@@ -569,43 +849,67 @@ function startGame(cfg) {
     }
 
     // yardımcı dostlar
-    for (const h of helpers) {
-      if (h.target && h.target.dead) h.target = null;
-      if (!h.target) h.target = pickHelperTarget(h);
+    for (let i = 0; i < helpers.length; i++) {
+      const h = helpers[i];
+      if (h.target && h.target.gen !== h.targetGen) { h.target = null; h.targetGen = -1; }
+      if (!h.target) {
+        const pick = pickHelperTarget(h);
+        h.target = pick;
+        h.targetGen = pick ? pick.gen : -1;
+      }
       let tx, ty, sp = h.def.speed;
       if (h.target) { tx = h.target.x; ty = h.target.y; }
-      else { // hedef yoksa oyuncunun çevresinde dolaş (boşta donup kalmasın)
+      else {
         h.idle += dt * 0.5;
-        const ring = 70 + h.seed * 80; tx = player.x + Math.cos(h.idle + h.seed * 6) * ring; ty = player.y + Math.sin(h.idle + h.seed * 6) * ring; sp *= 0.6;
+        const ring = 70 + h.seed * 80;
+        tx = player.x + Math.cos(h.idle + h.seed * 6) * ring;
+        ty = player.y + Math.sin(h.idle + h.seed * 6) * ring;
+        sp *= 0.6;
       }
       const dx = tx - h.x, dy = ty - h.y, d = Math.hypot(dx, dy) || 0.001;
       if (d > 6) { h.angle = Math.atan2(dy, dx); h.x += (dx / d) * sp * dt; h.y += (dy / d) * sp * dt; }
       h.phase += dt * 8;
-      if (h.target && d < h.def.radius + h.target.def.radius * 0.7) collectTrash(h.target, true);
+      if (h.target && d < h.def.radius + h.target.def.radius * 0.7) {
+        collectTrash(h.target, true);
+        h.target = null; h.targetGen = -1;
+      }
     }
 
-    // parçacıklar
-    for (let i = particles.length - 1; i >= 0; i--) {
-      const p = particles[i]; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
-      if (p.life <= 0) { particles[i] = particles[particles.length - 1]; particles.pop(); }
+    // parçacıklar (sıfır-GC swap-pop)
+    for (let i = particleCount - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+      if (p.life <= 0) {
+        const lastIdx = --particleCount;
+        particles[i] = particles[lastIdx];
+        particles[lastIdx] = p;
+      }
     }
-    for (let i = floats.length - 1; i >= 0; i--) {
-      const f = floats[i]; f.y -= 38 * dt; f.life -= dt;
-      if (f.life <= 0) floats.splice(i, 1);
+    // uçan yazılar (sıfır-GC swap-pop)
+    for (let i = floatCount - 1; i >= 0; i--) {
+      const f = floats[i];
+      f.y -= 38 * dt; f.life -= dt;
+      if (f.life <= 0) {
+        const lastIdx = --floatCount;
+        floats[i] = floats[lastIdx];
+        floats[lastIdx] = f;
+      }
     }
 
     // UI: sadece değiştiyse, saniyede en fazla ~8 kez; DOM yeniden kurulmaz
     uiTimer += dt;
     if (uiTimer >= 0.12) { uiTimer = 0; if (uiDirty) { uiDirty = false; updateHUD(); refreshShop(); } }
-    updateDashUI();
+    updateStatusBars();
   }
 
   // =======================================================================
   // ANA DÖNGÜ
   // =======================================================================
   const frame = {
-    time: 0, view, biome: null, playerTier: 1, player, playerRadius: 16, trashes, helpers, particles, floats,
-    currents: cfg.currents, station: ST, fx, touch, joyRadius: JO.radius
+    time: 0, view, biome: null, playerTier: 1, player, playerRadius: 16,
+    trashes, helpers, particles, particleCount: 0, floats, floatCount: 0,
+    currents: cfg.currents, station: ST, fx, touch, joyRadius: JO.radius,
+    cleanProgress: 0, feverTimer: 0, feverMax: FV.duration
   };
   let dbg = null, fpsAcc = 0, fpsN = 0;
   if (new URLSearchParams(location.search).has("debug")) { dbg = document.createElement("div"); dbg.className = "debug-fps"; document.body.appendChild(dbg); }
@@ -616,12 +920,22 @@ function startGame(cfg) {
     last = now;
     const dt = Math.min(raw, 0.05);
     update(dt);
-    frame.time = time; frame.biome = getBiome(); frame.playerTier = state.upgrades.tier; frame.playerRadius = getPlayerRadius();
-    frame.trashes = trashes; frame.helpers = helpers; frame.particles = particles; frame.floats = floats;
+    frame.time = time;
+    frame.biome = getBiome();
+    frame.playerTier = state.upgrades.tier;
+    frame.playerRadius = getPlayerRadius();
+    frame.helpers = helpers;
+    frame.particleCount = particleCount;
+    frame.floatCount = floatCount;
+    frame.cleanProgress = getCleanProgress();
+    frame.feverTimer = feverTimer;
     renderer.render(frame);
     if (dbg) {
       fpsAcc += raw; fpsN++;
-      if (fpsAcc > 0.5) { dbg.textContent = `FPS ${(fpsN / fpsAcc).toFixed(0)}\ntrash ${trashes.length}\nhelpers ${helpers.length}\nparticles ${particles.length}`; fpsAcc = fpsN = 0; }
+      if (fpsAcc > 0.5) {
+        dbg.textContent = `FPS ${(fpsN / fpsAcc).toFixed(0)}\ntrash ${trashes.length}\nhelpers ${helpers.length}\nparticles ${particleCount}\nclean %${Math.round(frame.cleanProgress * 100)}`;
+        fpsAcc = fpsN = 0;
+      }
     }
     requestAnimationFrame(loop);
   }
@@ -635,10 +949,11 @@ function startGame(cfg) {
   window.addEventListener("pagehide", persist);
 
   // ---------- başlat ----------
+  ensureBounty();
   resize();
   syncHelperEntities();
   refillTrashes(true);
   renderer.setBiome(getBiome());
-  buildShop(); updateHUD(); updateDashUI();
+  buildShop(); updateHUD(); updateStatusBars();
   requestAnimationFrame(t => { last = t; requestAnimationFrame(loop); });
 }

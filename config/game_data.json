@@ -20,6 +20,12 @@
       "gainBase": 6, "gainPerLevel": 0.6
     },
     "combo": { "max": 15, "window": 2.4, "bonusPerStack": 0.12 },
+    "fever": {
+      "duration": 10,
+      "triggerCombo": 15,
+      "magnetMult": 2.0,
+      "speedMult": 1.18
+    },
     "economy": {
       "valuePerLevel": 0.45, "pearlBonus": 0.25,
       "prestigeDivisor": 150,

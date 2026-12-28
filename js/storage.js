@@ -2,7 +2,7 @@
 // KAYIT YÖNETİMİ (localStorage) — Unity karşılığı: SaveSystem (PlayerPrefs/JSON)
 // Şema versiyonlu, eski kayıtları kayıpsız taşır (migrate) ve bozuk kaydı yedekler.
 // =========================================================================
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
 
 export function createDefaultState(cfg) {
   const upgrades = {};
@@ -20,6 +20,8 @@ export function createDefaultState(cfg) {
     runCollected: 0,     // bu koşu (prestij hesabı bunu kullanır → farm sömürüsü yok)
     upgrades,
     helpers,
+    bounty: null,
+    bountyDone: 0,
     settings: { muted: false }
   };
 }
@@ -76,6 +78,22 @@ export class SaveManager {
     });
     const cur = Math.floor(num(old.currentBiome, 0, 0, cfg.biomes.length - 1));
     s.currentBiome = s.unlockedBiomes[cur] ? cur : 0;
+    s.bountyDone = Math.floor(num(old.bountyDone, 0));
+    const ob = old.bounty;
+    if (ob && typeof ob === "object") {
+      const goal = num(ob.goal, 0, 0);
+      const reward = Math.floor(num(ob.reward, 0, 0));
+      if (goal > 0 && reward > 0 && typeof ob.kind === "string" && typeof ob.label === "string") {
+        s.bounty = {
+          kind: ob.kind,
+          targetId: typeof ob.targetId === "string" ? ob.targetId : "",
+          label: ob.label,
+          goal,
+          progress: Math.min(goal, num(ob.progress, 0, 0, goal)),
+          reward
+        };
+      }
+    }
     s.settings.muted = !!(old.settings && old.settings.muted);
     return s;
   }

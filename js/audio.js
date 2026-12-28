@@ -7,6 +7,7 @@ export class SoundEngine {
     this.master = null;
     this.muted = false;
     this._lastPop = 0;
+    this._lastVib = 0;
   }
 
   /** Kullanıcı etkileşiminden sonra çağrılmalı (tarayıcı autoplay politikası). */
@@ -25,6 +26,15 @@ export class SoundEngine {
   setMuted(m) {
     this.muted = !!m;
     if (this.master) this.master.gain.value = this.muted ? 0 : 1;
+  }
+
+  /** Destekleyen cihazlarda yumuşak dokunsal titreşim (ses/ayarlar butonuna bağlı). */
+  vibrate(pattern = 12, minGapMs = 75) {
+    if (this.muted || typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return;
+    const now = performance.now();
+    if (minGapMs > 0 && now - this._lastVib < minGapMs) return;
+    this._lastVib = now;
+    try { navigator.vibrate(pattern); } catch { /* yoksay */ }
   }
 
   _tone({ type = "sine", f0, f1 = f0, start = 0, dur = 0.12, vol = 0.08 }) {
@@ -59,6 +69,18 @@ export class SoundEngine {
 
   playBuy() {
     [523, 659, 784].forEach((f, i) => this._tone({ f0: f, start: i * 0.055, dur: 0.14, vol: 0.06 }));
+  }
+
+  playFever() {
+    [523, 659, 784, 1047, 1319].forEach((f, i) => {
+      this._tone({ type: i % 2 === 0 ? "triangle" : "sine", f0: f, f1: f * 1.04, start: i * 0.045, dur: 0.22, vol: 0.065 });
+    });
+    this.vibrate([14, 28, 18], 0);
+  }
+
+  playBounty() {
+    [587, 784, 988, 1175].forEach((f, i) => this._tone({ f0: f, start: i * 0.055, dur: 0.18, vol: 0.065 }));
+    this.vibrate([12, 24, 16], 0);
   }
 
   playPrestige() {

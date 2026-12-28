@@ -37,14 +37,21 @@
     </div>
   </div>
   <div class="top-actions">
-    <button class="icon-btn" id="audioBtn" title="Ses" aria-label="Ses">🔊</button>
+    <button class="icon-btn" id="audioBtn" title="Ses ve Titreşim" aria-label="Ses ve Titreşim">🔊</button>
     <button class="icon-btn" id="resetBtn" title="Kaydı Sıfırla" aria-label="Kaydı sıfırla">↺</button>
   </div>
 </header>
 
-<!-- KOMBO + BİLDİRİM (üst HUD'ın hemen altında akar, asla üst üste binmez) -->
+<!-- GÖREV + KOMBO/FEVER + BİLDİRİM (üst HUD'ın hemen altında akar, asla üst üste binmez) -->
 <div class="notice-stack" id="noticeStack">
-  <div class="combo-badge" id="comboBadge">x1.0 KOMBO</div>
+  <div class="bounty-badge" id="bountyBadge">
+    <span class="bounty-text" id="bountyText">🎯 Görev yükleniyor...</span>
+    <div class="bounty-bar"><div class="bounty-fill" id="bountyFill"></div></div>
+  </div>
+  <div class="combo-badge" id="comboBadge">
+    <span id="comboText">x1.0 KOMBO</span>
+    <div class="combo-bar"><div class="combo-fill" id="comboFill"></div></div>
+  </div>
   <div class="toast" id="toast"></div>
 </div>
 

@@ -60,20 +60,81 @@ button { font-family: inherit; }
 }
 .icon-btn:active { transform: scale(0.95); }
 
-/* ---------- KOMBO + TOAST ---------- */
+/* ---------- GÖREV + KOMBO/FEVER + TOAST ---------- */
 .notice-stack {
   position: fixed; z-index: 15; left: 0; right: 0;
-  top: calc(var(--top-h) + 8px);
-  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  top: calc(var(--top-h) + 6px);
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
   pointer-events: none;
+  padding: 0 10px;
 }
+.bounty-badge {
+  position: relative;
+  max-width: calc(100vw - 24px);
+  background: rgba(6, 36, 52, 0.80);
+  border: 1px solid rgba(56, 228, 197, 0.38);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  color: var(--text); font-size: 11px; font-weight: 700;
+  padding: 4px 12px 6px; border-radius: 99px;
+  box-shadow: 0 4px 14px rgba(0, 10, 20, 0.28);
+  overflow: hidden;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.2s ease;
+  white-space: nowrap; text-overflow: ellipsis;
+}
+.bounty-badge.done {
+  border-color: var(--gold);
+  box-shadow: 0 0 18px rgba(255, 209, 102, 0.65);
+  transform: scale(1.06);
+}
+.bounty-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bounty-bar {
+  position: absolute; left: 10px; right: 10px; bottom: 2px;
+  height: 3px; background: rgba(255,255,255,0.14); border-radius: 99px; overflow: hidden;
+}
+.bounty-fill {
+  height: 100%; width: 0%;
+  background: linear-gradient(90deg, #38e4c5, #ffd166);
+  border-radius: 99px; transition: width 0.2s ease;
+}
+
 .combo-badge {
+  position: relative;
+  max-width: calc(100vw - 24px);
   background: linear-gradient(135deg, rgba(255,209,102,0.94), rgba(255,159,28,0.94));
-  color: #241900; font-weight: 900; font-size: 13px; padding: 4px 12px;
-  border-radius: 99px; opacity: 0; transform: scale(0.9); transition: opacity 0.2s ease, transform 0.2s ease;
+  border: 0 solid rgba(255, 245, 190, 0.8);
+  color: #241900; font-weight: 900; font-size: 12px;
+  padding: 0 13px; max-height: 0; border-radius: 99px;
+  opacity: 0; transform: scale(0.9); overflow: hidden;
+  transition: opacity 0.18s ease, transform 0.18s ease, max-height 0.18s ease, padding 0.18s ease;
   box-shadow: 0 4px 16px rgba(255,180,40,0.4);
+  white-space: nowrap;
 }
-.combo-badge.active { opacity: 1; transform: scale(1); }
+.combo-badge.active {
+  opacity: 1; transform: scale(1);
+  max-height: 44px; padding: 4px 13px 7px; border-width: 1px;
+}
+.combo-badge.fever {
+  background: linear-gradient(135deg, #ffe066, #ff9f1c);
+  color: #2e1500;
+  border: 1.5px solid #fff7c2;
+  box-shadow: 0 0 22px rgba(255, 200, 50, 0.72);
+  animation: feverPulse 0.7s ease-in-out infinite alternate;
+}
+@keyframes feverPulse {
+  from { transform: scale(1); box-shadow: 0 0 16px rgba(255, 200, 50, 0.55); }
+  to { transform: scale(1.06); box-shadow: 0 0 28px rgba(255, 224, 102, 0.9); }
+}
+.combo-bar {
+  position: absolute; left: 10px; right: 10px; bottom: 2px;
+  height: 3px; background: rgba(36, 25, 0, 0.22); border-radius: 99px; overflow: hidden;
+}
+.combo-fill {
+  height: 100%; width: 0%;
+  background: rgba(36, 25, 0, 0.72);
+  border-radius: 99px; transition: width 0.08s linear;
+}
+.combo-badge.fever .combo-fill { background: #fff9db; }
+
 .toast {
   max-width: calc(100vw - 24px);
   background: rgba(6, 40, 56, 0.92); border: 1px solid var(--accent);
@@ -138,12 +199,34 @@ button { font-family: inherit; }
 .upg-foot { font-size: 11px; font-weight: 800; color: var(--gold); }
 .upg-lvl { font-size: 9.5px; color: var(--accent); background: rgba(56,228,197,0.14); padding: 1px 6px; border-radius: 6px; white-space: nowrap; }
 
+/* Telefon dikey ekran: tek satır yatay kayan mağaza şeridi → haritanın >%75'i açık */
+@media (max-width: 520px) {
+  .shop-panel {
+    display: flex; overflow-x: auto; overflow-y: hidden;
+    max-height: none; padding: 6px; gap: 6px;
+    scrollbar-width: none; scroll-snap-type: x proximity;
+  }
+  .shop-panel::-webkit-scrollbar { display: none; }
+  .upg-btn { flex: 0 0 136px; padding: 6px 8px; scroll-snap-align: start; }
+  .upg-lvl { padding: 1px 5px; }
+  .hud-bottom { gap: 5px; }
+  .bounty-badge { font-size: 10.5px; padding: 3px 10px 5px; }
+  .combo-badge.active { font-size: 11px; padding: 3px 11px 6px; }
+}
+
 /* Kısa (yatay) ekranlar: panel yatay kayar, haritaya yer kalır */
 @media (max-height: 480px) {
-  .shop-panel { display: flex; overflow-x: auto; overflow-y: hidden; max-height: none; padding: 6px; }
-  .upg-btn { flex: 0 0 128px; }
+  .shop-panel {
+    display: flex; overflow-x: auto; overflow-y: hidden;
+    max-height: none; padding: 5px; gap: 5px;
+    scrollbar-width: none;
+  }
+  .shop-panel::-webkit-scrollbar { display: none; }
+  .upg-btn { flex: 0 0 124px; padding: 5px 7px; }
   .hud-bottom { gap: 4px; }
   .currency { font-size: 14px; }
+  .bounty-badge { font-size: 10px; padding: 2px 9px 5px; }
+  .notice-stack { top: calc(var(--top-h) + 4px); gap: 3px; }
 }
 @media (max-width: 380px) {
   .stats-row { gap: 8px; padding: 6px 9px; }
