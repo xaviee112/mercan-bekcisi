@@ -1,7 +1,7 @@
 {
   "settings": {
     "worldSize": 3200,
-    "maxActiveTrash": 95,
+    "maxActiveTrash": 280,
     "saveKey": "mercan_bekcisi_save_v1",
     "autosaveSeconds": 5
   },
@@ -25,7 +25,7 @@
       "prestigeDivisor": 150,
       "goldenChance": 0.035, "goldenMultiplier": 8
     },
-    "spawn": { "eatableBias": 0.7, "nearMin": 420, "nearMax": 940, "startNear": 28 },
+    "spawn": { "eatableBias": 0.78, "nearMin": 190, "nearMax": 560, "startNear": 155, "despawnDist": 880 },
     "station": { "x": 0, "y": 0, "radius": 150, "dashRefillPerSecond": 14 },
     "joystick": { "radius": 64, "deadzone": 10, "doubleTapMs": 300 }
   },
@@ -35,16 +35,16 @@
     { "x": -120, "y": -720, "dx": 0.85, "dy": 0.45, "len": 760, "width": 105 }
   ],
   "biomes": [
-    { "id": 0, "name": "Mercan Koyu", "decor": "reef", "bgTop": "#0e5e78", "bgBot": "#072f42", "sand": "#bfa574", "goal": 150, "unlockCost": 0, "mult": 1.0, "minTier": 1, "maxTier": 2, "accent": "#38e4c5", "rays": 0.07, "fog": "#0a4a5e", "fogAlpha": 0.0, "vignette": 0.15 },
+    { "id": 0, "name": "Mercan Koyu", "decor": "reef", "bgTop": "#0e5e78", "bgBot": "#072f42", "sand": "#bfa574", "goal": 600, "unlockCost": 0, "mult": 1.0, "minTier": 1, "maxTier": 2, "accent": "#38e4c5", "rays": 0.07, "fog": "#0a4a5e", "fogAlpha": 0.0, "vignette": 0.15 },
     { "id": 1, "name": "Yosun Ormanı", "decor": "kelp", "bgTop": "#0c5957", "bgBot": "#052a2b", "sand": "#7f9468", "goal": 400, "unlockCost": 1200, "mult": 2.2, "minTier": 2, "maxTier": 3, "accent": "#6ee7b7", "rays": 0.11, "fog": "#0a4a40", "fogAlpha": 0.1, "vignette": 0.25 },
     { "id": 2, "name": "Batık Koyu", "decor": "wreck", "bgTop": "#134263", "bgBot": "#071f33", "sand": "#8e826e", "goal": 900, "unlockCost": 9500, "mult": 4.5, "minTier": 3, "maxTier": 4, "accent": "#7dd3fc", "rays": 0.05, "fog": "#0a2a44", "fogAlpha": 0.18, "vignette": 0.35 },
     { "id": 3, "name": "Derin Çukur", "decor": "deep", "bgTop": "#172554", "bgBot": "#070c24", "sand": "#4e5470", "goal": 2000, "unlockCost": 65000, "mult": 9.0, "minTier": 4, "maxTier": 5, "accent": "#c084fc", "rays": 0.0, "fog": "#050a1e", "fogAlpha": 0.22, "vignette": 0.55 },
     { "id": 4, "name": "Büyük Plastik Adası", "decor": "plastic", "bgTop": "#1e3a4c", "bgBot": "#091824", "sand": "#6f685a", "goal": 4500, "unlockCost": 420000, "mult": 20.0, "minTier": 5, "maxTier": 6, "accent": "#fbbf24", "rays": 0.04, "fog": "#3a3a24", "fogAlpha": 0.2, "vignette": 0.4 }
   ],
   "trashTypes": [
-    { "id": "micro", "name": "Mikroplastik", "tier": 1, "radius": 9, "value": 3, "color": "#ff7b7b", "shape": "dot" },
-    { "id": "cap", "name": "Şişe Kapağı", "tier": 1, "radius": 11, "value": 5, "color": "#4cc9f0", "shape": "cap" },
-    { "id": "cig", "name": "İzmarit", "tier": 1, "radius": 12, "value": 6, "color": "#f4a261", "shape": "stick" },
+    { "id": "micro", "name": "Mikroplastik", "tier": 1, "radius": 9, "value": 1, "color": "#ff7b7b", "shape": "dot" },
+    { "id": "cap", "name": "Şişe Kapağı", "tier": 1, "radius": 11, "value": 2, "color": "#4cc9f0", "shape": "cap" },
+    { "id": "cig", "name": "İzmarit", "tier": 1, "radius": 12, "value": 2, "color": "#f4a261", "shape": "stick" },
     { "id": "bottle", "name": "Pet Şişe", "tier": 2, "radius": 17, "value": 18, "color": "#90e0ef", "shape": "bottle" },
     { "id": "can", "name": "Teneke Kutu", "tier": 2, "radius": 16, "value": 24, "color": "#f28482", "shape": "can" },
     { "id": "chair", "name": "Plastik Sandalye", "tier": 3, "radius": 24, "value": 75, "color": "#e9ecef", "shape": "chair" },

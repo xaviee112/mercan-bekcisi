@@ -45,10 +45,10 @@ export class SoundEngine {
     if (!this.ctx) return;
     // Aynı karede onlarca "pop" üst üste binmesin
     const now = this.ctx.currentTime;
-    if (now - this._lastPop < 0.03) return;
+    if (now - this._lastPop < 0.036) return;
     this._lastPop = now;
-    const base = 360 + Math.min(combo, 12) * 42;
-    this._tone({ f0: base, f1: base * 1.45, dur: 0.11, vol: 0.08 });
+    const base = 380 + Math.min(combo, 15) * 38;
+    this._tone({ f0: base, f1: base * 1.48, dur: 0.095, vol: 0.075 });
   }
 
   playGolden() {

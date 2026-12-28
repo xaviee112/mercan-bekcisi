@@ -6,10 +6,19 @@
 <title>Mercan Bekçisi — Derin Okyanus</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='13'%3E%F0%9F%90%A0%3C/text%3E%3C/svg%3E" />
 <link rel="stylesheet" href="css/style.css" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
 </head>
 <body>
 
 <canvas id="game"></canvas>
+<canvas id="uiOverlay" class="ui-overlay"></canvas>
 
 <!-- ÜST HUD -->
 <header class="hud-top" id="hudTop">
@@ -24,7 +33,7 @@
         <span id="biomePct">%0</span>
       </div>
       <div class="progress-bg"><div class="progress-fill" id="biomeBar"></div></div>
-      <div class="sub-meta" id="subMeta">Tier 1 • 0 / 150 atık</div>
+      <div class="sub-meta" id="subMeta">Tier 1 • 0 / 600 atık</div>
     </div>
   </div>
   <div class="top-actions">

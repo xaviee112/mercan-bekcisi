@@ -77,19 +77,38 @@ function startGame(cfg) {
     return pool[Math.floor(Math.random() * pool.length)] || cfg.trashTypes[0];
   }
 
+  function pickSpawnNear(minR = SP.nearMin, maxR = SP.nearMax) {
+    const lim = WORLD * 0.46;
+    const speed = Math.hypot(player.vx, player.vy);
+    for (let i = 0; i < 12; i++) {
+      // Hareket halindeyken %60 ön görüş yayına, %40 tüm çevreye yoğunlaş
+      const forward = speed > 25 && i < 6 && Math.random() < 0.6;
+      const a = forward
+        ? player.angle + (Math.random() - 0.5) * Math.PI * 1.15
+        : Math.random() * Math.PI * 2;
+      const d = minR + Math.sqrt(Math.random()) * (maxR - minR);
+      const x = player.x + Math.cos(a) * d;
+      const y = player.y + Math.sin(a) * d;
+      if (Math.abs(x) <= lim && Math.abs(y) <= lim) return { x, y };
+    }
+    // Kenardaysa dünya merkezine doğru yakında doğur
+    const a = Math.atan2(-player.y, -player.x) + (Math.random() - 0.5) * 1.6;
+    const d = minR + Math.random() * (maxR - minR);
+    return {
+      x: Math.max(-lim, Math.min(lim, player.x + Math.cos(a) * d)),
+      y: Math.max(-lim, Math.min(lim, player.y + Math.sin(a) * d))
+    };
+  }
+
   function spawnTrash(near = true) {
     const def = pickTrashDef(), lim = WORLD * 0.46;
-    let x = 0, y = 0, ok = false;
-    for (let i = 0; i < 10 && !ok; i++) {
-      if (near) {
-        const a = Math.random() * Math.PI * 2, d = SP.nearMin + Math.random() * (SP.nearMax - SP.nearMin);
-        x = player.x + Math.cos(a) * d; y = player.y + Math.sin(a) * d;
-      } else {
-        x = (Math.random() * 2 - 1) * lim; y = (Math.random() * 2 - 1) * lim;
-      }
-      ok = Math.abs(x) <= lim && Math.abs(y) <= lim; // kenara yığılmasın: sınır dışıysa yeniden dene
+    let x = 0, y = 0;
+    if (near) {
+      ({ x, y } = pickSpawnNear(SP.nearMin, SP.nearMax));
+    } else {
+      x = (Math.random() * 2 - 1) * lim;
+      y = (Math.random() * 2 - 1) * lim;
     }
-    if (!ok) { x = (Math.random() * 2 - 1) * lim; y = (Math.random() * 2 - 1) * lim; }
     trashes.push({
       def, x, y, rot: Math.random() * Math.PI * 2, bob: Math.random() * Math.PI * 2,
       golden: Math.random() < EC.goldenChance, lockFlash: 0, bounceCd: 0, dead: false, claim: null
@@ -99,15 +118,25 @@ function startGame(cfg) {
   function refillTrashes(reset = false) {
     if (reset) {
       trashes = [];
-      for (let i = 0; i < SP.startNear; i++) {
-        // oyuncunun etrafında hemen toplanacak çöp olsun
+      // Başlangıçta ekranın hemen içi ve çevresi yoğun çöp kümesiyle dolsun
+      const startN = Math.min(S.maxActiveTrash, SP.startNear);
+      for (let i = 0; i < startN; i++) {
         spawnTrash(true);
-        const t = trashes[trashes.length - 1], a = Math.random() * Math.PI * 2, d = 140 + Math.random() * 520;
-        t.x = Math.max(-WORLD * 0.46, Math.min(WORLD * 0.46, player.x + Math.cos(a) * d));
-        t.y = Math.max(-WORLD * 0.46, Math.min(WORLD * 0.46, player.y + Math.sin(a) * d));
+        const t = trashes[trashes.length - 1];
+        const p = pickSpawnNear(85, SP.nearMax);
+        t.x = p.x; t.y = p.y;
       }
     }
-    while (trashes.length < S.maxActiveTrash) spawnTrash(!reset);
+    // Kalan çöplerin büyük bölümü görüş çevresinin orta halkasında, geri kalanı dünyada
+    while (trashes.length < S.maxActiveTrash) {
+      const midRing = Math.random() < 0.72;
+      spawnTrash(midRing);
+      if (midRing) {
+        const t = trashes[trashes.length - 1];
+        const p = pickSpawnNear(SP.nearMin, SP.nearMax * 1.45);
+        t.x = p.x; t.y = p.y;
+      }
+    }
     for (const h of helpers) h.target = null;
   }
 
@@ -455,7 +484,9 @@ function startGame(cfg) {
       return null;
     }
     if (mouse.active) {
-      const wx = view.camX + (mouse.x - view.cx) / player.zoom, wy = view.camY + (mouse.y - view.cy) / player.zoom;
+      const pt = renderer.screenToWorld && renderer.screenToWorld(mouse.x, mouse.y);
+      const wx = pt ? pt.x : view.camX + (mouse.x - view.cx) / player.zoom;
+      const wy = pt ? pt.y : view.camY + (mouse.y - view.cy) / player.zoom;
       const dx = wx - player.x, dy = wy - player.y, d = Math.hypot(dx, dy);
       if (d > 8) return { x: dx / d, y: dy / d, f: Math.min(1, d / 90) };
     }
@@ -509,13 +540,23 @@ function startGame(cfg) {
     fx.active = !!intent && (touch.active || mouse.down);
     if (intent) { fx.dx = intent.x; fx.dy = intent.y; fx.f = intent.f; }
 
-    // çöp etkileşimi + mıknatıs
+    // çöp etkileşimi + mıknatıs + çok uzak çöpleri görüş çevresine geri taşıma
     const pr = getPlayerRadius(), mag = getMagnetRange(), tier = state.upgrades.tier;
+    const despawnDist = SP.despawnDist || 1050;
+    let recycled = 0;
     for (let i = trashes.length - 1; i >= 0; i--) {
       const t = trashes[i];
       if (t.lockFlash > 0) t.lockFlash -= dt;
       if (t.bounceCd > 0) t.bounceCd -= dt;
       const dx = player.x - t.x, dy = player.y - t.y, d = Math.hypot(dx, dy) || 0.001;
+      if (d > despawnDist && recycled < 4 && (!t.claim || t.claim.target !== t)) {
+        const p = pickSpawnNear(SP.nearMin, SP.nearMax);
+        t.x = p.x; t.y = p.y; t.def = pickTrashDef();
+        t.golden = Math.random() < EC.goldenChance;
+        t.lockFlash = 0; t.bounceCd = 0; t.claim = null;
+        recycled++;
+        continue;
+      }
       const canEat = t.def.tier <= tier;
       if (canEat && d < mag + pr) { t.x += (dx / d) * MG.pullSpeed * dt; t.y += (dy / d) * MG.pullSpeed * dt; }
       if (d < pr + t.def.radius * 0.72) {

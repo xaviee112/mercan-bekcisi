@@ -1,12 +1,18 @@
 // =========================================================================
-// ÇİZİM MOTORU (Canvas 2D) — Unity karşılığı: görsel katman (sprite/prefab'lar)
-// - Çöp sprite'ları bir kez offscreen canvas'a çizilir, sonra drawImage ile basılır.
-// - Ekran dışı nesneler (culling) çizilmez.
-// - Her biyomun kendine özgü arka plan/parallax detayları vardır.
+// GERÇEK 3D ÇİZİM MOTORU (Three.js WebGL) — Mercan Bekçisi
+// - iOS Safari uyumlu: EffectComposer / UnrealBloomPass YOK, doğrudan render.
+// - ACESFilmicToneMapping (0.95) + FogExp2 + HemisphereLight + DirectionalLight.
+// - 280+ çöp için birleştirilmiş vertex-renkli geometri + InstancedMesh.
+// - Yuvarlatılmış, yüzgeç/kuyruk sallayan 3D balık ve yardımcı dost modelleri.
+// - Hafif 2D overlay canvas: uçan +kabuk yazıları, 🔒T rozetleri, dokunmatik joystick.
 // =========================================================================
-const TAU = Math.PI * 2;
+import * as THREE from "three";
 
-// Eski tarayıcılar (Safari < 16) için roundRect polyfill
+const TAU = Math.PI * 2;
+const SCALE = 0.1;      // 10 oyun birimi = 1 Three.js 3D birimi (3200 -> 320)
+const SWIM_Y = 2.6;     // Balık, dostlar ve çöplerin yüzme yüksekliği
+
+// Eski tarayıcılar (Safari < 16) için 2D overlay roundRect polyfill
 if (typeof CanvasRenderingContext2D !== "undefined" && !CanvasRenderingContext2D.prototype.roundRect) {
   CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
     r = Math.max(0, Math.min(typeof r === "number" ? r : (r && r[0]) || 0, Math.abs(w) / 2, Math.abs(h) / 2));
@@ -28,840 +34,1579 @@ function mulberry32(a) {
   };
 }
 
-// ---- renk yardımcıları ----
-function rgb(hex) { const n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
-function mix(hex, t, target) {
-  const [r, g, b] = rgb(hex);
-  return `rgb(${Math.round(r + (target[0] - r) * t)},${Math.round(g + (target[1] - g) * t)},${Math.round(b + (target[2] - b) * t)})`;
+function shadeColor(hex, factor) {
+  const c = new THREE.Color(hex);
+  if (factor >= 1) c.lerp(new THREE.Color(0xffffff), Math.min(1, factor - 1));
+  else c.multiplyScalar(Math.max(0, factor));
+  return c;
 }
-const lighten = (h, t) => mix(h, t, [255, 255, 255]);
-const darken = (h, t) => mix(h, t, [0, 0, 0]);
-function rgba(hex, a) { const [r, g, b] = rgb(hex); return `rgba(${r},${g},${b},${a})`; }
 
-function rr(c, x, y, w, h, r) { c.beginPath(); c.roundRect(x, y, w, h, r); }
-const OUT = "rgba(4,24,36,0.55)";
-function outline(c, w = 1.3) { c.strokeStyle = OUT; c.lineWidth = w; c.stroke(); }
-function circle(c, x, y, r) { c.beginPath(); c.arc(x, y, r, 0, TAU); }
+function seafloorY(x, z) {
+  const dist = Math.hypot(x, z);
+  const flat = Math.min(1, Math.max(0, (dist - 13) / 14));
+  return (Math.sin(x * 0.055) * Math.cos(z * 0.055) + 0.5 * Math.sin((x + z) * 0.085)) * 0.52 * flat;
+}
 
-// =========================================================================
-// ÇÖP ŞEKİLLERİ — (ctx, yarıçap, renk). Merkez (0,0).
-// =========================================================================
-const SHAPES = {
-  // Mikroplastik: küçük parçacık kümesi
-  dot(c, r, col) {
-    c.fillStyle = col;
-    circle(c, 0, 0, r * 0.62); c.fill(); outline(c);
-    circle(c, r * 0.62, -r * 0.5, r * 0.27); c.fill(); outline(c);
-    circle(c, -r * 0.7, r * 0.45, r * 0.3); c.fill(); outline(c);
-    c.fillStyle = "rgba(255,255,255,0.6)";
-    circle(c, -r * 0.2, -r * 0.22, r * 0.17); c.fill();
-  },
+/**
+ * Birden fazla geometri parçasını tek bir vertex-renkli BufferGeometry içinde birleştirir.
+ * Böylece çok renkli 3D çöpler tek InstancedMesh draw call ile çizilir.
+ */
+function mergeParts(parts) {
+  const prepared = [];
+  let totalVerts = 0;
+  const mat4 = new THREE.Matrix4();
+  const quat = new THREE.Quaternion();
+  const euler = new THREE.Euler();
+  const posV = new THREE.Vector3();
+  const scaleV = new THREE.Vector3();
 
-  // Şişe kapağı (üstten): tırtıklı kenar + iç disk
-  cap(c, r, col) {
-    const n = 14;
-    c.beginPath();
-    for (let i = 0; i < n * 2; i++) {
-      const a = (i / (n * 2)) * TAU, rad = i % 2 ? r * 0.84 : r * 0.98;
-      c[i ? "lineTo" : "moveTo"](Math.cos(a) * rad, Math.sin(a) * rad);
-    }
-    c.closePath(); c.fillStyle = col; c.fill(); outline(c);
-    c.fillStyle = darken(col, 0.22); circle(c, 0, 0, r * 0.66); c.fill();
-    c.strokeStyle = darken(col, 0.5); c.lineWidth = 1; circle(c, 0, 0, r * 0.42); c.stroke();
-    c.strokeStyle = "rgba(255,255,255,0.65)"; c.lineWidth = 1.6; c.lineCap = "round";
-    c.beginPath(); c.arc(0, 0, r * 0.52, -2.7, -1.3); c.stroke();
-  },
-
-  // İzmarit: kül ucu + kâğıt + turuncu filtre
-  stick(c, r, col) {
-    const h = r * 0.5;
-    rr(c, -r, -h / 2, r * 0.5, h, h * 0.4); c.fillStyle = "#6b7280"; c.fill(); outline(c);
-    c.fillStyle = "#f6f1e6"; c.fillRect(-r * 0.55, -h / 2, r * 0.8, h);
-    c.strokeStyle = OUT; c.lineWidth = 1; c.strokeRect(-r * 0.55, -h / 2, r * 0.8, h);
-    c.strokeStyle = "#3f3f46"; c.lineWidth = 1.4;
-    c.beginPath(); c.moveTo(-r * 0.52, -h / 2); c.lineTo(-r * 0.52, h / 2); c.stroke();
-    rr(c, r * 0.25, -h / 2, r * 0.75, h, h * 0.35); c.fillStyle = col; c.fill(); outline(c);
-    c.fillStyle = "rgba(120,60,10,0.55)";
-    for (let i = 0; i < 4; i++) { circle(c, r * (0.42 + i * 0.16), (i % 2 ? 1 : -1) * h * 0.12, 0.9); c.fill(); }
-  },
-
-  // Pet şişe: yarı saydam, etiketli, mavi kapaklı
-  bottle(c, r, col) {
-    const w = r * 0.55, top = -r * 0.85, bot = r * 0.85;
-    c.beginPath();
-    c.moveTo(-r * 0.17, top + r * 0.2); c.lineTo(-r * 0.17, top + r * 0.4);
-    c.quadraticCurveTo(-w, top + r * 0.55, -w, top + r * 0.9);
-    c.lineTo(-w, bot - r * 0.18); c.quadraticCurveTo(-w, bot, -w + r * 0.2, bot);
-    c.lineTo(w - r * 0.2, bot); c.quadraticCurveTo(w, bot, w, bot - r * 0.18);
-    c.lineTo(w, top + r * 0.9); c.quadraticCurveTo(w, top + r * 0.55, r * 0.17, top + r * 0.4);
-    c.lineTo(r * 0.17, top + r * 0.2); c.closePath();
-    c.fillStyle = rgba(col, 0.55); c.fill(); outline(c);
-    // su seviyesi
-    c.save(); c.clip();
-    c.fillStyle = "rgba(120,210,240,0.35)"; c.fillRect(-w, r * 0.1, w * 2, r);
-    c.restore();
-    // etiket
-    c.fillStyle = "#ef476f"; c.fillRect(-w, -r * 0.12, w * 2, r * 0.5);
-    c.fillStyle = "#fff"; c.fillRect(-w, r * 0.02, w * 2, r * 0.12);
-    // kapak
-    rr(c, -r * 0.21, top, r * 0.42, r * 0.22, 2); c.fillStyle = "#2563eb"; c.fill(); outline(c);
-    // vurgu + kaburgalar
-    c.strokeStyle = "rgba(255,255,255,0.6)"; c.lineWidth = 2.4; c.lineCap = "round";
-    c.beginPath(); c.moveTo(-w * 0.6, top + r * 1.0); c.lineTo(-w * 0.6, -r * 0.2); c.stroke();
-    c.strokeStyle = "rgba(255,255,255,0.3)"; c.lineWidth = 1;
-    for (let i = 0; i < 2; i++) { c.beginPath(); c.moveTo(-w, bot - r * (0.3 + i * 0.2)); c.lineTo(w, bot - r * (0.3 + i * 0.2)); c.stroke(); }
-  },
-
-  // Teneke kutu: gümüş kapak, etiketli gövde, açma halkası
-  can(c, r, col) {
-    const w = r * 0.58, top = -r * 0.78, bot = r * 0.78, e = r * 0.2;
-    c.fillStyle = "#8d99a3"; c.beginPath(); c.ellipse(0, bot, w, e, 0, 0, TAU); c.fill();
-    const g = c.createLinearGradient(-w, 0, w, 0);
-    g.addColorStop(0, lighten(col, 0.35)); g.addColorStop(0.5, col); g.addColorStop(1, darken(col, 0.35));
-    c.fillStyle = g; c.fillRect(-w, top, w * 2, bot - top); 
-    c.strokeStyle = OUT; c.lineWidth = 1.2; c.strokeRect(-w, top, w * 2, bot - top);
-    // etiket
-    c.fillStyle = "rgba(255,255,255,0.9)"; c.fillRect(-w, -r * 0.3, w * 2, r * 0.7);
-    c.fillStyle = "#e63946"; circle(c, 0, r * 0.05, r * 0.26); c.fill();
-    c.fillStyle = "#fff"; c.fillRect(-r * 0.2, r * 0.0, r * 0.4, r * 0.1);
-    // üst kapak
-    c.fillStyle = "#cfd8dc"; c.beginPath(); c.ellipse(0, top, w, e, 0, 0, TAU); c.fill(); outline(c);
-    c.fillStyle = "#90a4ae"; c.beginPath(); c.ellipse(0, top, w * 0.72, e * 0.62, 0, 0, TAU); c.fill();
-    c.strokeStyle = "#455a64"; c.lineWidth = 1.5; circle(c, r * 0.12, top, r * 0.1); c.stroke();
-    c.strokeStyle = "rgba(255,255,255,0.55)"; c.lineWidth = 2; c.lineCap = "round";
-    c.beginPath(); c.moveTo(-w * 0.7, top + r * 0.25); c.lineTo(-w * 0.7, bot - r * 0.2); c.stroke();
-  },
-
-  // Plastik sandalye (önden)
-  chair(c, r, col) {
-    const dark = darken(col, 0.3);
-    c.fillStyle = dark;
-    c.fillRect(-r * 0.62, r * 0.28, r * 0.13, r * 0.68); c.fillRect(r * 0.49, r * 0.28, r * 0.13, r * 0.68);
-    c.fillRect(-r * 0.3, r * 0.28, r * 0.1, r * 0.55); c.fillRect(r * 0.2, r * 0.28, r * 0.1, r * 0.55);
-    rr(c, -r * 0.58, -r * 0.95, r * 1.16, r * 0.95, r * 0.22); c.fillStyle = col; c.fill(); outline(c);
-    c.fillStyle = darken(col, 0.18);
-    for (let i = 0; i < 3; i++) { rr(c, -r * 0.4, -r * 0.78 + i * r * 0.26, r * 0.8, r * 0.13, 3); c.fill(); }
-    rr(c, -r * 0.78, -r * 0.02, r * 1.56, r * 0.34, r * 0.12); c.fillStyle = lighten(col, 0.1); c.fill(); outline(c);
-    c.fillStyle = "rgba(255,255,255,0.55)"; c.fillRect(-r * 0.7, 0, r * 0.5, r * 0.07);
-  },
-
-  // Araba lastiği: dişli sırt, jant, cıvata delikleri
-  tire(c, r, col) {
-    const R = r * 0.97;
-    c.fillStyle = col; circle(c, 0, 0, R); c.fill(); outline(c, 1.6);
-    c.fillStyle = "#59616a";
-    const n = 18;
-    for (let i = 0; i < n; i++) {
-      c.save(); c.rotate((i / n) * TAU);
-      c.fillRect(R * 0.8, -R * 0.07, R * 0.2, R * 0.14);
-      c.restore();
-    }
-    c.strokeStyle = "#1f2327"; c.lineWidth = r * 0.07; circle(c, 0, 0, R * 0.72); c.stroke();
-    c.strokeStyle = "rgba(255,255,255,0.18)"; c.lineWidth = 2; c.beginPath(); c.arc(0, 0, R * 0.86, -2.6, -1.2); c.stroke();
-    c.fillStyle = "#aab4be"; circle(c, 0, 0, R * 0.42); c.fill(); outline(c, 1);
-    c.fillStyle = "#6b7680"; circle(c, 0, 0, R * 0.2); c.fill();
-    c.fillStyle = "#2a2f35";
-    for (let i = 0; i < 5; i++) { const a = (i / 5) * TAU; circle(c, Math.cos(a) * R * 0.31, Math.sin(a) * R * 0.31, R * 0.045); c.fill(); }
-  },
-
-  // Batık varil: çizgili (tehlike bandı), halkalı
-  barrel(c, r, col) {
-    const w = r * 0.62, h = r * 0.9;
-    c.beginPath();
-    c.moveTo(-w * 0.85, -h); c.quadraticCurveTo(-w * 1.18, 0, -w * 0.85, h);
-    c.lineTo(w * 0.85, h); c.quadraticCurveTo(w * 1.18, 0, w * 0.85, -h); c.closePath();
-    const g = c.createLinearGradient(-w, 0, w, 0);
-    g.addColorStop(0, lighten(col, 0.3)); g.addColorStop(0.45, col); g.addColorStop(1, darken(col, 0.38));
-    c.fillStyle = g; c.fill(); outline(c, 1.5);
-    c.save(); c.clip();
-    // tehlike bandı (sarı-siyah çizgili)
-    c.fillStyle = "#facc15"; c.fillRect(-w * 1.3, -r * 0.2, w * 2.6, r * 0.42);
-    c.fillStyle = "#1f2937";
-    for (let i = -6; i < 6; i++) {
-      c.beginPath(); c.moveTo(i * r * 0.24, -r * 0.2); c.lineTo(i * r * 0.24 + r * 0.12, -r * 0.2);
-      c.lineTo(i * r * 0.24 + r * 0.02, r * 0.22); c.lineTo(i * r * 0.24 - r * 0.1, r * 0.22); c.closePath(); c.fill();
-    }
-    // metal halkalar
-    c.fillStyle = "rgba(20,20,24,0.55)";
-    c.fillRect(-w * 1.3, -h * 0.72, w * 2.6, r * 0.09); c.fillRect(-w * 1.3, h * 0.62, w * 2.6, r * 0.09);
-    // pas lekeleri
-    c.fillStyle = "rgba(110,50,20,0.45)";
-    c.beginPath(); c.ellipse(w * 0.35, -h * 0.4, r * 0.16, r * 0.1, 0.4, 0, TAU); c.fill();
-    c.beginPath(); c.ellipse(-w * 0.3, h * 0.38, r * 0.12, r * 0.18, -0.3, 0, TAU); c.fill();
-    c.restore();
-    c.fillStyle = darken(col, 0.3); c.beginPath(); c.ellipse(0, -h, w * 0.85, r * 0.14, 0, 0, TAU); c.fill(); outline(c);
-    c.fillStyle = "#1f2937"; circle(c, w * 0.3, -h, r * 0.07); c.fill();
-  },
-
-  // Petrol tankı: yatay silindir, perçinli bantlar, valf, yanıcı işareti
-  tank(c, r, col) {
-    const hh = r * 0.55;
-    rr(c, -r, -hh, r * 2, hh * 2, hh); 
-    const g = c.createLinearGradient(0, -hh, 0, hh);
-    g.addColorStop(0, lighten(col, 0.35)); g.addColorStop(0.5, col); g.addColorStop(1, darken(col, 0.4));
-    c.fillStyle = g; c.fill(); outline(c, 1.6);
-    c.strokeStyle = "rgba(60,30,0,0.55)"; c.lineWidth = 2.2;
-    [-0.45, 0.45].forEach(x => { c.beginPath(); c.moveTo(r * x, -hh * 0.98); c.lineTo(r * x, hh * 0.98); c.stroke(); });
-    c.fillStyle = "rgba(40,20,0,0.6)";
-    [-0.45, 0.45].forEach(x => { for (let i = -2; i <= 2; i++) { circle(c, r * x + 3, i * hh * 0.35, 1.6); c.fill(); } });
-    // valf
-    rr(c, -r * 0.12, -hh - r * 0.14, r * 0.24, r * 0.16, 3); c.fillStyle = "#475569"; c.fill(); outline(c);
-    // tehlike rombu
-    c.save(); c.rotate(Math.PI / 4); c.fillStyle = "#fff7e0"; c.fillRect(-r * 0.17, -r * 0.17, r * 0.34, r * 0.34); c.strokeStyle = "#b91c1c"; c.lineWidth = 2; c.strokeRect(-r * 0.17, -r * 0.17, r * 0.34, r * 0.34); c.restore();
-    c.fillStyle = "#b91c1c"; c.beginPath(); c.moveTo(0, -r * 0.1); c.quadraticCurveTo(r * 0.1, 0, 0, r * 0.1); c.quadraticCurveTo(-r * 0.1, 0, 0, -r * 0.1); c.fill();
-    // pas
-    c.fillStyle = "rgba(120,50,10,0.4)"; c.beginPath(); c.ellipse(r * 0.7, hh * 0.3, r * 0.14, r * 0.1, 0.3, 0, TAU); c.fill();
-  },
-
-  // Eski buzdolabı: paslı kapı, iki kulp, yosun
-  fridge(c, r, col) {
-    const w = r * 0.58, h = r * 0.96;
-    c.fillStyle = "#64748b"; c.fillRect(-w * 0.9, h, r * 0.18, r * 0.08); c.fillRect(w * 0.9 - r * 0.18, h, r * 0.18, r * 0.08);
-    rr(c, -w, -h, w * 2, h * 2, r * 0.1);
-    const g = c.createLinearGradient(-w, 0, w, 0);
-    g.addColorStop(0, "#f1f5f9"); g.addColorStop(0.6, col); g.addColorStop(1, darken(col, 0.3));
-    c.fillStyle = g; c.fill(); outline(c, 1.5);
-    c.strokeStyle = "rgba(30,41,59,0.6)"; c.lineWidth = 1.6;
-    c.beginPath(); c.moveTo(-w, -h * 0.32); c.lineTo(w, -h * 0.32); c.stroke();
-    c.fillStyle = "#475569"; c.fillRect(w * 0.55, -h * 0.85, r * 0.09, r * 0.32); c.fillRect(w * 0.55, -h * 0.22, r * 0.09, r * 0.55);
-    c.save(); rr(c, -w, -h, w * 2, h * 2, r * 0.1); c.clip();
-    c.fillStyle = "rgba(125,70,30,0.5)"; c.beginPath(); c.ellipse(-w * 0.3, h * 0.65, r * 0.3, r * 0.18, 0.2, 0, TAU); c.fill();
-    c.beginPath(); c.ellipse(w * 0.5, h * 0.15, r * 0.12, r * 0.22, 0, 0, TAU); c.fill();
-    c.fillStyle = "rgba(60,150,80,0.55)"; c.beginPath(); c.ellipse(-w * 0.45, -h * 0.75, r * 0.26, r * 0.14, -0.3, 0, TAU); c.fill();
-    c.restore();
-  },
-
-  // Tekne enkazı: tahta gövde, kırık direk, yırtık yelken
-  boat(c, r, col) {
-    c.fillStyle = "#4a3426"; c.fillRect(-r * 0.05, -r * 0.7, r * 0.1, r * 0.6);
-    c.fillStyle = "rgba(235,235,225,0.8)";
-    c.beginPath(); c.moveTo(r * 0.05, -r * 0.66); c.lineTo(r * 0.5, -r * 0.2); c.lineTo(r * 0.3, -r * 0.14); c.lineTo(r * 0.38, -r * 0.1); c.lineTo(r * 0.05, -r * 0.1); c.closePath(); c.fill(); outline(c, 1);
-    c.beginPath();
-    c.moveTo(-r, -r * 0.18); c.lineTo(r, -r * 0.18);
-    c.quadraticCurveTo(r * 0.78, r * 0.62, r * 0.2, r * 0.62); c.lineTo(-r * 0.45, r * 0.62);
-    c.quadraticCurveTo(-r * 0.92, r * 0.5, -r, -r * 0.18); c.closePath();
-    c.fillStyle = col; c.fill(); outline(c, 1.6);
-    c.save(); c.clip();
-    c.strokeStyle = "rgba(40,22,10,0.55)"; c.lineWidth = 1.3;
-    for (let i = 1; i < 4; i++) { c.beginPath(); c.moveTo(-r, -r * 0.18 + i * r * 0.2); c.lineTo(r, -r * 0.18 + i * r * 0.2); c.stroke(); }
-    c.fillStyle = "#d9a066"; c.fillRect(-r, -r * 0.18, r * 2, r * 0.1);
-    c.fillStyle = "#0f2a38"; c.beginPath(); c.ellipse(-r * 0.15, r * 0.18, r * 0.17, r * 0.12, 0.2, 0, TAU); c.fill();
-    c.fillStyle = "rgba(20,10,4,0.75)"; c.beginPath(); c.moveTo(r * 0.3, r * 0.1); c.lineTo(r * 0.55, r * 0.0); c.lineTo(r * 0.5, r * 0.3); c.lineTo(r * 0.34, r * 0.4); c.closePath(); c.fill();
-    c.restore();
-  },
-
-  // Hurda araba: paslı kasa, kırık cam, tekerlekler
-  car(c, r, col) {
-    c.fillStyle = "#cfd8dc"; // yedek: arka tampon
-    rr(c, -r * 0.98, r * 0.0, r * 1.96, r * 0.55, r * 0.14); c.fillStyle = col; c.fill(); outline(c, 1.5);
-    c.beginPath(); c.moveTo(-r * 0.55, 0); c.lineTo(-r * 0.32, -r * 0.55); c.lineTo(r * 0.3, -r * 0.55); c.lineTo(r * 0.62, 0); c.closePath();
-    c.fillStyle = darken(col, 0.12); c.fill(); outline(c, 1.5);
-    c.fillStyle = "#9ed3e6";
-    c.beginPath(); c.moveTo(-r * 0.46, -r * 0.05); c.lineTo(-r * 0.27, -r * 0.46); c.lineTo(r * 0.0, -r * 0.46); c.lineTo(r * 0.0, -r * 0.05); c.closePath(); c.fill();
-    c.beginPath(); c.moveTo(r * 0.08, -r * 0.05); c.lineTo(r * 0.08, -r * 0.46); c.lineTo(r * 0.27, -r * 0.46); c.lineTo(r * 0.5, -r * 0.05); c.closePath(); c.fill();
-    c.strokeStyle = "rgba(255,255,255,0.8)"; c.lineWidth = 1.2; // çatlak
-    c.beginPath(); c.moveTo(-r * 0.2, -r * 0.44); c.lineTo(-r * 0.1, -r * 0.2); c.lineTo(-r * 0.2, -r * 0.06); c.moveTo(-r * 0.1, -r * 0.2); c.lineTo(r * 0.0, -r * 0.16); c.stroke();
-    c.fillStyle = "rgba(125,60,20,0.55)";
-    c.beginPath(); c.ellipse(r * 0.4, r * 0.25, r * 0.22, r * 0.12, 0.2, 0, TAU); c.fill();
-    c.beginPath(); c.ellipse(-r * 0.6, r * 0.2, r * 0.15, r * 0.2, 0, 0, TAU); c.fill();
-    c.fillStyle = "#fde68a"; c.fillRect(r * 0.88, r * 0.08, r * 0.1, r * 0.14); // far
-    [-0.55, 0.55].forEach(x => {
-      c.fillStyle = "#1f2327"; circle(c, r * x, r * 0.55, r * 0.23); c.fill(); outline(c);
-      c.fillStyle = "#9aa4ad"; circle(c, r * x, r * 0.55, r * 0.11); c.fill();
-    });
-  },
-
-  // Kargo konteyneri: oluklu, paslı, kapı kilit çubukları
-  container(c, r, col) {
-    rr(c, -r, -r * 0.6, r * 2, r * 1.2, 4); c.fillStyle = col; c.fill(); outline(c, 1.8);
-    c.save(); rr(c, -r, -r * 0.6, r * 2, r * 1.2, 4); c.clip();
-    const n = 16, step = (r * 2) / n;
-    for (let i = 0; i < n; i++) {
-      c.fillStyle = i % 2 ? "rgba(0,0,0,0.2)" : "rgba(255,255,255,0.1)";
-      c.fillRect(-r + i * step, -r * 0.6, step, r * 1.2);
-    }
-    c.fillStyle = "rgba(0,0,0,0.45)"; c.fillRect(-r, -r * 0.6, r * 2, r * 0.07); c.fillRect(-r, r * 0.53, r * 2, r * 0.07);
-    // kapı ucu
-    c.fillStyle = "rgba(0,0,0,0.28)"; c.fillRect(r * 0.74, -r * 0.6, r * 0.26, r * 1.2);
-    c.strokeStyle = "#cbd5e1"; c.lineWidth = 2;
-    [0.84, 0.92].forEach(x => { c.beginPath(); c.moveTo(r * x, -r * 0.5); c.lineTo(r * x, r * 0.5); c.stroke(); });
-    c.fillStyle = "#94a3b8"; c.fillRect(r * 0.82, -r * 0.05, r * 0.14, r * 0.1);
-    // pas
-    c.fillStyle = "rgba(125,60,20,0.6)";
-    c.beginPath(); c.ellipse(-r * 0.55, r * 0.2, r * 0.22, r * 0.14, 0.3, 0, TAU); c.fill();
-    c.beginPath(); c.ellipse(r * 0.05, -r * 0.3, r * 0.3, r * 0.1, -0.2, 0, TAU); c.fill();
-    c.beginPath(); c.ellipse(-r * 0.1, r * 0.4, r * 0.12, r * 0.12, 0, 0, TAU); c.fill();
-    // etiket
-    c.fillStyle = "rgba(255,255,255,0.85)"; c.fillRect(-r * 0.7, -r * 0.34, r * 0.5, r * 0.18);
-    c.fillStyle = "#1f2937"; c.fillRect(-r * 0.66, -r * 0.3, r * 0.3, r * 0.04); c.fillRect(-r * 0.66, -r * 0.23, r * 0.22, r * 0.03);
-    c.restore();
-    c.fillStyle = "#334155"; [[-1, -0.6], [1, -0.6], [-1, 0.6], [1, 0.6]].forEach(([x, y]) => { c.fillRect(r * x - (x > 0 ? r * 0.1 : 0), r * y - (y > 0 ? r * 0.1 : 0), r * 0.1, r * 0.1); });
+  for (const p of parts) {
+    const g = p.geo.index ? p.geo.toNonIndexed() : p.geo.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    posV.set(...(p.pos || [0, 0, 0]));
+    euler.set(...(p.rot || [0, 0, 0]));
+    quat.setFromEuler(euler);
+    scaleV.set(...(p.scale || [1, 1, 1]));
+    mat4.compose(posV, quat, scaleV);
+    g.applyMatrix4(mat4);
+    const count = g.attributes.position.count;
+    totalVerts += count;
+    const col = p.color instanceof THREE.Color ? p.color : new THREE.Color(p.color);
+    prepared.push({ g, col, count });
   }
-};
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const colors = new Float32Array(totalVerts * 3);
+
+  let offset = 0;
+  for (const { g, col, count } of prepared) {
+    positions.set(g.attributes.position.array, offset * 3);
+    normals.set(g.attributes.normal.array, offset * 3);
+    for (let i = 0; i < count; i++) {
+      const idx = (offset + i) * 3;
+      colors[idx] = col.r;
+      colors[idx + 1] = col.g;
+      colors[idx + 2] = col.b;
+    }
+    offset += count;
+    g.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  merged.computeBoundingSphere();
+  return merged;
+}
 
 // =========================================================================
-// ARKA PLAN SÜSLERİ — d: {x,y,s,ph,rot,hue,col}
+// PROSEDÜREL DOKULAR (Kum tabanı, akıntı şeridi, temas gölgesi)
 // =========================================================================
-const DECOR = {
-  sandPatch(c, d) {
-    c.globalAlpha = 0.16; c.fillStyle = d.col;
-    c.beginPath(); c.ellipse(d.x, d.y, d.s * 1.6, d.s * 0.9, d.rot, 0, TAU); c.fill(); c.globalAlpha = 1;
-  },
-  seagrass(c, d, t) {
-    c.save(); c.translate(d.x, d.y); c.strokeStyle = `hsla(${d.hue},50%,40%,0.55)`; c.lineWidth = 3; c.lineCap = "round";
-    for (let k = -1; k <= 1; k++) {
-      const sw = Math.sin(t * 1.5 + d.ph + k) * d.s * 0.2;
-      c.beginPath(); c.moveTo(k * 4, 0); c.quadraticCurveTo(k * 4 + sw * 0.3, -d.s * 0.5, k * 5 + sw, -d.s); c.stroke();
-    }
-    c.restore();
-  },
-  rock(c, d) {
-    c.fillStyle = "rgba(14,44,56,0.6)"; c.beginPath(); c.ellipse(d.x, d.y, d.s, d.s * 0.62, d.rot, 0, TAU); c.fill();
-    c.beginPath(); c.ellipse(d.x + d.s * 0.55, d.y + d.s * 0.12, d.s * 0.6, d.s * 0.4, d.rot, 0, TAU); c.fill();
-    c.fillStyle = "rgba(160,200,210,0.14)"; c.beginPath(); c.ellipse(d.x - d.s * 0.15, d.y - d.s * 0.2, d.s * 0.5, d.s * 0.22, d.rot, 0, TAU); c.fill();
-  },
-  coralBranch(c, d, t) {
-    c.save(); c.translate(d.x, d.y); c.lineCap = "round"; const s = d.s;
-    for (let k = -2; k <= 2; k++) {
-      const a = -Math.PI / 2 + k * 0.42 + Math.sin(t * 1.1 + d.ph + k) * 0.04, len = s * (0.78 - Math.abs(k) * 0.12);
-      const ex = Math.cos(a) * len, ey = Math.sin(a) * len;
-      c.strokeStyle = `hsla(${d.hue},68%,58%,0.62)`; c.lineWidth = s * 0.13;
-      c.beginPath(); c.moveTo(0, 0); c.lineTo(ex, ey); c.stroke();
-      c.lineWidth = s * 0.08;
-      c.beginPath(); c.moveTo(ex * 0.55, ey * 0.55); c.lineTo(ex * 0.55 + Math.cos(a + 0.8) * len * 0.35, ey * 0.55 + Math.sin(a + 0.8) * len * 0.35); c.stroke();
-      c.fillStyle = `hsla(${d.hue},85%,78%,0.8)`; circle(c, ex, ey, s * 0.07); c.fill();
-    }
-    c.restore();
-  },
-  coralFan(c, d, t) {
-    c.save(); c.translate(d.x, d.y); const s = d.s;
-    c.fillStyle = `hsla(${d.hue},70%,60%,0.42)`;
-    c.beginPath(); c.moveTo(0, 0); c.arc(0, 0, s * 0.8, Math.PI * 1.1, Math.PI * 1.9); c.closePath(); c.fill();
-    c.strokeStyle = `hsla(${d.hue},80%,75%,0.55)`; c.lineWidth = 1.4;
-    for (let i = 0; i <= 6; i++) { const a = Math.PI * (1.1 + 0.8 * i / 6) + Math.sin(t + d.ph) * 0.02; c.beginPath(); c.moveTo(0, 0); c.lineTo(Math.cos(a) * s * 0.8, Math.sin(a) * s * 0.8); c.stroke(); }
-    c.restore();
-  },
-  anemone(c, d, t) {
-    c.save(); c.translate(d.x, d.y); const s = d.s;
-    c.fillStyle = `hsla(${d.hue},55%,38%,0.6)`; c.beginPath(); c.ellipse(0, 0, s * 0.3, s * 0.16, 0, 0, TAU); c.fill();
-    c.strokeStyle = `hsla(${d.hue + 20},85%,68%,0.7)`; c.lineWidth = 2.2; c.lineCap = "round";
-    for (let i = 0; i < 10; i++) {
-      const a = -Math.PI * (0.1 + 0.8 * i / 9), sw = Math.sin(t * 2 + d.ph + i) * s * 0.06;
-      c.beginPath(); c.moveTo(Math.cos(a) * s * 0.2, 0); c.lineTo(Math.cos(a) * s * 0.5 + sw, Math.sin(a) * s * 0.6); c.stroke();
-    }
-    c.restore();
-  },
-  starfish(c, d) {
-    c.save(); c.translate(d.x, d.y); c.rotate(d.rot * 3); const s = d.s * 0.5;
-    c.fillStyle = "hsla(18,85%,60%,0.7)"; c.beginPath();
-    for (let i = 0; i < 10; i++) { const a = (i / 10) * TAU - Math.PI / 2, rad = i % 2 ? s * 0.45 : s; c[i ? "lineTo" : "moveTo"](Math.cos(a) * rad, Math.sin(a) * rad); }
-    c.closePath(); c.fill(); c.restore();
-  },
-  kelp(c, d, t) {
-    c.save(); c.translate(d.x, d.y); const s = d.s, segs = 7;
-    c.strokeStyle = `hsla(${d.hue},55%,34%,0.72)`; c.lineWidth = 4 + s * 0.02; c.lineCap = "round";
-    const pts = []; c.beginPath(); c.moveTo(0, 0);
-    for (let i = 1; i <= segs; i++) { const yy = -s * i / segs, xx = Math.sin(t * 1.2 + d.ph + i * 0.6) * s * 0.045 * i; pts.push(xx, yy); c.lineTo(xx, yy); }
-    c.stroke();
-    c.fillStyle = `hsla(${d.hue},60%,42%,0.6)`;
-    for (let i = 1; i < segs; i++) { const side = i % 2 ? 1 : -1; c.beginPath(); c.ellipse(pts[i * 2] + side * 10, pts[i * 2 + 1], 10, 4.5, side * 0.5, 0, TAU); c.fill(); }
-    c.restore();
-  },
-  wreckRibs(c, d) {
-    c.save(); c.translate(d.x, d.y); c.rotate(d.rot * 0.4); const s = d.s;
-    c.strokeStyle = "rgba(70,48,34,0.75)"; c.lineWidth = s * 0.05; c.lineCap = "round";
-    for (let i = 0; i < 6; i++) {
-      const x = -s * 0.5 + i * s * 0.2, h = s * (0.5 + (3 - Math.abs(i - 2.5)) * 0.1);
-      c.beginPath(); c.moveTo(x, 0); c.quadraticCurveTo(x - s * 0.1, -h * 0.6, x + s * 0.1, -h); c.stroke();
-    }
-    c.lineWidth = s * 0.07; c.beginPath(); c.moveTo(-s * 0.6, 0); c.lineTo(s * 0.6, 0); c.stroke();
-    c.fillStyle = "rgba(60,140,90,0.3)"; c.beginPath(); c.ellipse(-s * 0.2, -s * 0.05, s * 0.25, s * 0.07, 0, 0, TAU); c.fill();
-    c.restore();
-  },
-  anchor(c, d) {
-    c.save(); c.translate(d.x, d.y); c.rotate(d.rot); const s = d.s;
-    c.strokeStyle = "rgba(30,44,54,0.8)"; c.lineWidth = s * 0.12; c.lineCap = "round";
-    c.beginPath(); c.moveTo(0, -s); c.lineTo(0, s * 0.8); c.stroke();
-    c.beginPath(); c.moveTo(-s * 0.4, -s * 0.6); c.lineTo(s * 0.4, -s * 0.6); c.stroke();
-    c.beginPath(); c.arc(0, -s * 1.1, s * 0.18, 0, TAU); c.stroke();
-    c.beginPath(); c.arc(0, s * 0.2, s * 0.7, 0.15 * Math.PI, 0.85 * Math.PI); c.stroke();
-    c.restore();
-  },
-  crate(c, d) {
-    c.save(); c.translate(d.x, d.y); c.rotate(d.rot); const s = d.s;
-    c.fillStyle = "rgba(80,56,36,0.75)"; c.fillRect(-s / 2, -s / 2, s, s);
-    c.strokeStyle = "rgba(30,20,12,0.8)"; c.lineWidth = 2; c.strokeRect(-s / 2, -s / 2, s, s);
-    c.beginPath(); c.moveTo(-s / 2, -s / 2); c.lineTo(s / 2, s / 2); c.moveTo(s / 2, -s / 2); c.lineTo(-s / 2, s / 2); c.stroke();
-    c.restore();
-  },
-  glowDot(c, d, t) {
-    const a = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * 1.5 + d.ph));
-    c.fillStyle = `hsla(${d.hue},90%,72%,${a * 0.18})`; circle(c, d.x, d.y, d.s * 3.2); c.fill();
-    c.fillStyle = `hsla(${d.hue},95%,78%,${a})`; circle(c, d.x, d.y, d.s); c.fill();
-  },
-  jelly(c, d, t) {
-    const x = d.x + Math.sin(t * 0.3 + d.ph) * 40, y = d.y + Math.sin(t * 0.4 + d.ph * 1.3) * 25;
-    const s = d.s * (1 + 0.12 * Math.sin(t * 2 + d.ph));
-    c.save(); c.translate(x, y);
-    c.fillStyle = `hsla(${d.hue},90%,70%,0.12)`; c.beginPath(); c.arc(0, 0, s * 1.7, Math.PI, 0); c.fill();
-    c.fillStyle = `hsla(${d.hue},90%,70%,0.45)`;
-    c.beginPath(); c.arc(0, 0, s, Math.PI, 0); c.quadraticCurveTo(s * 0.4, s * 0.35, 0, s * 0.2); c.quadraticCurveTo(-s * 0.4, s * 0.35, -s, 0); c.fill();
-    c.strokeStyle = `hsla(${d.hue},95%,80%,0.55)`; c.lineWidth = 1.6; c.lineCap = "round";
-    for (let i = -2; i <= 2; i++) {
-      c.beginPath(); c.moveTo(i * s * 0.35, s * 0.2);
-      for (let k = 1; k <= 4; k++) c.lineTo(i * s * 0.35 + Math.sin(t * 2 + d.ph + k + i) * s * 0.18, s * 0.2 + k * s * 0.4);
-      c.stroke();
-    }
-    c.restore();
-  },
-  tubeWorm(c, d, t) {
-    c.save(); c.translate(d.x, d.y); const s = d.s;
-    for (let k = -1; k <= 2; k++) {
-      const sw = Math.sin(t * 1.2 + d.ph + k) * s * 0.12, h = s * (0.8 + (k & 1) * 0.35);
-      c.strokeStyle = "rgba(60,50,110,0.75)"; c.lineWidth = s * 0.1; c.lineCap = "round";
-      c.beginPath(); c.moveTo(k * s * 0.18, 0); c.quadraticCurveTo(k * s * 0.18 + sw, -h * 0.5, k * s * 0.22 + sw, -h); c.stroke();
-      c.fillStyle = `hsla(${d.hue},95%,72%,0.25)`; circle(c, k * s * 0.22 + sw, -h, s * 0.2); c.fill();
-      c.fillStyle = `hsla(${d.hue},95%,78%,0.9)`; circle(c, k * s * 0.22 + sw, -h, s * 0.07); c.fill();
-    }
-    c.restore();
-  },
-  crystal(c, d, t) {
-    c.save(); c.translate(d.x, d.y); const s = d.s, p = 0.75 + 0.25 * Math.sin(t * 1.4 + d.ph);
-    [[-0.3, 0.7, 0.14], [0, 1, 0.17], [0.32, 0.6, 0.13]].forEach(([x, h, w]) => {
-      c.fillStyle = `hsla(${d.hue},70%,62%,${0.4 * p})`;
-      c.beginPath(); c.moveTo(s * (x - w), 0); c.lineTo(s * x, -s * h); c.lineTo(s * (x + w), 0); c.closePath(); c.fill();
-      c.strokeStyle = `hsla(${d.hue},90%,85%,${0.5 * p})`; c.lineWidth = 1.2; c.stroke();
-    });
-    c.restore();
-  },
-  bag(c, d, t) {
-    c.save(); c.translate(d.x + Math.sin(t * 0.5 + d.ph) * 14, d.y + Math.sin(t * 0.7 + d.ph) * 8);
-    c.rotate(d.rot + Math.sin(t * 0.6 + d.ph) * 0.15); const s = d.s;
-    c.fillStyle = "rgba(235,245,250,0.26)"; c.strokeStyle = "rgba(255,255,255,0.45)"; c.lineWidth = 1.4;
-    c.beginPath(); c.moveTo(-s * 0.4, -s * 0.5); c.quadraticCurveTo(-s * 0.7, 0, -s * 0.45, s * 0.55);
-    c.quadraticCurveTo(0, s * 0.72, s * 0.45, s * 0.55); c.quadraticCurveTo(s * 0.7, 0, s * 0.4, -s * 0.5); c.closePath(); c.fill(); c.stroke();
-    c.beginPath(); c.arc(-s * 0.22, -s * 0.55, s * 0.18, Math.PI, 0); c.arc(s * 0.22, -s * 0.55, s * 0.18, Math.PI, 0); c.stroke();
-    c.strokeStyle = "rgba(255,255,255,0.25)"; c.beginPath(); c.moveTo(-s * 0.15, -s * 0.3); c.quadraticCurveTo(0, 0, -s * 0.2, s * 0.35); c.stroke();
-    c.restore();
-  },
-  ring6(c, d, t) {
-    c.save(); c.translate(d.x, d.y); c.rotate(d.rot * 3 + Math.sin(t * 0.5 + d.ph) * 0.2); const s = d.s;
-    c.strokeStyle = "rgba(220,235,240,0.5)"; c.lineWidth = 2.6;
-    for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) { circle(c, (i - 1) * s * 0.62, (j - 0.5) * s * 0.62, s * 0.26); c.stroke(); }
-    c.restore();
-  },
-  net(c, d, t) {
-    const s = d.s, nx = 7, ny = 5; c.strokeStyle = "rgba(215,205,160,0.42)"; c.lineWidth = 1.5;
-    const px = (i, j) => d.x + j * s * 0.2;
-    const py = (i, j) => d.y + i * s * 0.18 + Math.sin(t * 0.8 + d.ph + j * 0.6 + i * 0.4) * 5;
+function createSandTexture() {
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = 256;
+  const c = cv.getContext("2d");
+  c.fillStyle = "#f2ecde";
+  c.fillRect(0, 0, 256, 256);
+
+  // Çok yumuşak, doğal kum kıvrımları
+  const rng = mulberry32(4242);
+  for (let i = 0; i < 12; i++) {
+    const y = (i / 12) * 256;
+    c.strokeStyle = i % 2 ? "rgba(255,255,248,0.16)" : "rgba(145,122,86,0.065)";
+    c.lineWidth = 8 + rng() * 6;
     c.beginPath();
-    for (let i = 0; i < ny; i++) { c.moveTo(px(i, 0), py(i, 0)); for (let j = 1; j < nx; j++) c.lineTo(px(i, j), py(i, j)); }
-    for (let j = 0; j < nx; j++) { c.moveTo(px(0, j), py(0, j)); for (let i = 1; i < ny; i++) c.lineTo(px(i, j), py(i, j)); }
-    c.stroke();
-  },
-  foam(c, d, t) {
-    c.save(); c.translate(d.x, d.y + Math.sin(t * 0.8 + d.ph) * 4); c.rotate(d.rot * 3); const s = d.s;
-    c.fillStyle = "rgba(240,240,228,0.5)"; rr(c, -s / 2, -s * 0.35, s, s * 0.7, 4); c.fill();
-    c.fillStyle = "rgba(120,120,100,0.35)"; for (let i = 0; i < 4; i++) { circle(c, (i - 1.5) * s * 0.2, (i % 2 ? 1 : -1) * s * 0.1, 1.4); c.fill(); }
-    c.restore();
-  },
-  bottleSil(c, d, t) {
-    c.save(); c.translate(d.x, d.y + Math.sin(t * 0.9 + d.ph) * 5); c.rotate(d.rot * 4); const s = d.s;
-    c.fillStyle = "rgba(170,210,225,0.32)"; rr(c, -s * 0.3, -s * 0.5, s * 0.6, s, s * 0.15); c.fill();
-    c.fillRect(-s * 0.12, -s * 0.8, s * 0.24, s * 0.35); c.fillStyle = "rgba(60,110,200,0.5)"; c.fillRect(-s * 0.14, -s * 0.9, s * 0.28, s * 0.14);
-    c.restore();
-  },
-  // ---- uzak katman (parallax) ----
-  hill(c, d) { c.fillStyle = "rgba(3,34,50,0.28)"; c.beginPath(); c.ellipse(d.x, d.y, d.s * 1.3, d.s * 0.5, 0, 0, TAU); c.fill(); },
-  kelpSil(c, d, t) {
-    c.save(); c.translate(d.x, d.y); c.strokeStyle = "rgba(2,40,34,0.3)"; c.lineWidth = 8; c.lineCap = "round"; c.beginPath(); c.moveTo(0, 0);
-    for (let i = 1; i <= 6; i++) c.lineTo(Math.sin(t * 0.8 + d.ph + i * 0.5) * d.s * 0.05 * i, -d.s * i / 6);
-    c.stroke(); c.restore();
-  },
-  shipSil(c, d) {
-    c.save(); c.translate(d.x, d.y); c.rotate(d.rot * 0.5); const s = d.s;
-    c.fillStyle = "rgba(2,14,26,0.5)"; c.strokeStyle = "rgba(2,14,26,0.5)";
-    c.beginPath(); c.moveTo(-s * 0.9, -s * 0.1); c.lineTo(s * 0.95, -s * 0.18); c.quadraticCurveTo(s * 0.7, s * 0.3, s * 0.25, s * 0.34);
-    c.lineTo(-s * 0.55, s * 0.34); c.quadraticCurveTo(-s * 0.85, s * 0.25, -s * 0.9, -s * 0.1); c.closePath(); c.fill();
-    c.fillRect(-s * 0.25, -s * 0.34, s * 0.38, s * 0.24);
-    c.lineWidth = s * 0.025; c.beginPath(); c.moveTo(-s * 0.45, -s * 0.1); c.lineTo(-s * 0.5, -s * 0.85); c.moveTo(s * 0.4, -s * 0.15); c.lineTo(s * 0.46, -s * 0.66); c.stroke();
-    c.beginPath(); c.moveTo(-s * 0.5, -s * 0.8); c.lineTo(-s * 0.18, -s * 0.5); c.lineTo(-s * 0.48, -s * 0.38); c.closePath(); c.fill();
-    c.restore();
-  },
-  plasticMass(c, d) {
-    c.fillStyle = "rgba(30,26,14,0.32)";
-    for (let k = 0; k < 10; k++) {
-      c.beginPath(); c.ellipse(d.x + Math.cos(k * 2.4 + d.ph) * d.s * 0.55, d.y + Math.sin(k * 1.7 + d.ph) * d.s * 0.18, d.s * (0.16 + ((k * 37) % 5) * 0.03), d.s * 0.1, k, 0, TAU); c.fill();
+    for (let x = 0; x <= 256; x += 16) {
+      const wy = y + Math.sin((x / 256) * TAU + i * 0.9) * 8;
+      if (x === 0) c.moveTo(x, wy); else c.lineTo(x, wy);
     }
-  },
-  bagSil(c, d) { c.fillStyle = "rgba(20,30,30,0.28)"; c.beginPath(); c.ellipse(d.x, d.y, d.s * 0.45, d.s * 0.6, d.rot, 0, TAU); c.fill(); }
-};
+    c.stroke();
+  }
+  // Hafif su altı ışık (kaustik) parıltı halkaları
+  c.strokeStyle = "rgba(185, 245, 255, 0.14)";
+  c.lineWidth = 2.5;
+  for (let i = 0; i < 14; i++) {
+    const x = rng() * 256, y = rng() * 256, r = 18 + rng() * 26;
+    c.beginPath();
+    c.ellipse(x, y, r, r * 0.65, rng() * Math.PI, 0, TAU);
+    c.stroke();
+  }
+  // İnce doğal kum taneleri
+  for (let i = 0; i < 1200; i++) {
+    const x = rng() * 256, y = rng() * 256;
+    c.fillStyle = rng() > 0.5 ? "rgba(255,252,242,0.14)" : "rgba(110,92,64,0.08)";
+    c.fillRect(x, y, 2, 2);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(16, 16);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 
+function createCurrentTexture() {
+  const cv = document.createElement("canvas");
+  cv.width = 256; cv.height = 128;
+  const c = cv.getContext("2d");
+  c.clearRect(0, 0, 256, 128);
+
+  const grad = c.createLinearGradient(0, 0, 0, 128);
+  grad.addColorStop(0, "rgba(110,235,255,0.0)");
+  grad.addColorStop(0.5, "rgba(130,242,255,0.22)");
+  grad.addColorStop(1, "rgba(110,235,255,0.0)");
+  c.fillStyle = grad;
+  c.fillRect(0, 0, 256, 128);
+
+  c.strokeStyle = "rgba(200,252,255,0.75)";
+  c.lineWidth = 6;
+  c.lineCap = "round";
+  c.lineJoin = "round";
+  for (let i = 0; i < 3; i++) {
+    const x = 36 + i * 84;
+    c.beginPath();
+    c.moveTo(x - 16, 26); c.lineTo(x + 14, 64); c.lineTo(x - 16, 102);
+    c.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createShadowTexture() {
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = 64;
+  const c = cv.getContext("2d");
+  const g = c.createRadialGradient(32, 32, 4, 32, 32, 30);
+  g.addColorStop(0, "rgba(2, 14, 24, 0.42)");
+  g.addColorStop(0.6, "rgba(2, 14, 24, 0.16)");
+  g.addColorStop(1, "rgba(2, 14, 24, 0.0)");
+  c.fillStyle = g;
+  c.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// =========================================================================
+// TİER 1-6 STYLIZED LOW-POLY 3D ÇÖP GEOMETRİLERİ (birim yarıçap r = 1)
+// =========================================================================
+function buildTrashGeometry(shape, hexColor) {
+  const col = new THREE.Color(hexColor);
+  const dark = shadeColor(hexColor, 0.68);
+  const light = shadeColor(hexColor, 1.32);
+
+  switch (shape) {
+    // Tier 1: Mikroplastik — 3 küçük renkli plastik parçacık kümesi
+    case "dot":
+      return mergeParts([
+        { geo: new THREE.IcosahedronGeometry(0.68, 1), color: col, pos: [0, 0, 0] },
+        { geo: new THREE.DodecahedronGeometry(0.36, 0), color: light, pos: [0.68, 0.18, -0.45], rot: [0.5, 0.7, 0] },
+        { geo: new THREE.OctahedronGeometry(0.38, 0), color: dark, pos: [-0.62, -0.1, 0.5], rot: [0.3, 1.1, 0.4] }
+      ]);
+
+    // Tier 1: Şişe kapağı — tırtıklı plastik kapak diski
+    case "cap":
+      return mergeParts([
+        { geo: new THREE.CylinderGeometry(1.0, 1.04, 0.44, 14), color: col, pos: [0, 0, 0] },
+        { geo: new THREE.CylinderGeometry(0.76, 0.76, 0.48, 12), color: dark, pos: [0, 0.04, 0] },
+        { geo: new THREE.TorusGeometry(0.64, 0.08, 6, 12), color: light, pos: [0, 0.25, 0], rot: [Math.PI / 2, 0, 0] }
+      ]);
+
+    // Tier 1: İzmarit — turuncu filtre + krem kâğıt + kül ucu
+    case "stick":
+      return mergeParts([
+        { geo: new THREE.CylinderGeometry(0.28, 0.28, 0.85, 8), color: col, pos: [0.58, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.27, 0.27, 0.92, 8), color: "#f6f1e6", pos: [-0.28, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.28, 0.26, 0.28, 8), color: "#52525b", pos: [-0.85, 0, 0], rot: [0, 0, Math.PI / 2] }
+      ]);
+
+    // Tier 2: Pet şişe — açık mavi gövde + kırmızı etiket + mavi kapak
+    case "bottle":
+      return mergeParts([
+        { geo: new THREE.CylinderGeometry(0.46, 0.48, 1.32, 10), color: col, pos: [-0.12, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.2, 0.45, 0.36, 10), color: light, pos: [0.68, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.23, 0.23, 0.24, 10), color: "#2563eb", pos: [0.96, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.49, 0.49, 0.46, 10), color: "#ef476f", pos: [-0.08, 0, 0], rot: [0, 0, Math.PI / 2] }
+      ]);
+
+    // Tier 2: Teneke kutu — kırmızı/beyaz gövde + metalik gümüş kapaklar
+    case "can":
+      return mergeParts([
+        { geo: new THREE.CylinderGeometry(0.56, 0.56, 1.38, 12), color: col, pos: [0, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.575, 0.575, 0.5, 12), color: "#f8fafc", pos: [0, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.52, 0.56, 0.14, 12), color: "#cbd5e1", pos: [0.74, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.56, 0.52, 0.14, 12), color: "#94a3b8", pos: [-0.74, 0, 0], rot: [0, 0, Math.PI / 2] }
+      ]);
+
+    // Tier 3: Plastik sandalye — 4 bacak + oturak + sırtlık
+    case "chair":
+      return mergeParts([
+        { geo: new THREE.BoxGeometry(1.18, 0.16, 1.1), color: light, pos: [0, 0.05, 0] },
+        { geo: new THREE.BoxGeometry(1.14, 1.05, 0.15), color: col, pos: [0, 0.62, -0.48] },
+        { geo: new THREE.BoxGeometry(0.14, 0.82, 0.14), color: dark, pos: [-0.48, -0.4, -0.44] },
+        { geo: new THREE.BoxGeometry(0.14, 0.82, 0.14), color: dark, pos: [0.48, -0.4, -0.44] },
+        { geo: new THREE.BoxGeometry(0.14, 0.82, 0.14), color: dark, pos: [-0.48, -0.4, 0.44] },
+        { geo: new THREE.BoxGeometry(0.14, 0.82, 0.14), color: dark, pos: [0.48, -0.4, 0.44] }
+      ]);
+
+    // Tier 3: Araba lastiği — kalın torus lastik + gümüş jant
+    case "tire":
+      return mergeParts([
+        { geo: new THREE.TorusGeometry(0.68, 0.32, 10, 18), color: col, rot: [Math.PI / 2, 0, 0] },
+        { geo: new THREE.CylinderGeometry(0.42, 0.42, 0.34, 12), color: "#94a3b8", pos: [0, 0, 0] },
+        { geo: new THREE.CylinderGeometry(0.18, 0.18, 0.42, 8), color: "#475569", pos: [0, 0, 0] }
+      ]);
+
+    // Tier 4: Batık varil — paslı varil + sarı tehlike bandı + metal halkalar
+    case "barrel":
+      return mergeParts([
+        { geo: new THREE.CylinderGeometry(0.62, 0.62, 1.56, 12), color: col, pos: [0, 0, 0], rot: [0.25, 0, Math.PI / 2] },
+        { geo: new THREE.CylinderGeometry(0.64, 0.64, 0.4, 12), color: "#facc15", pos: [0, 0, 0], rot: [0.25, 0, Math.PI / 2] },
+        { geo: new THREE.TorusGeometry(0.64, 0.055, 6, 12), color: "#1e293b", pos: [0.52, 0, 0], rot: [0, Math.PI / 2, 0] },
+        { geo: new THREE.TorusGeometry(0.64, 0.055, 6, 12), color: "#1e293b", pos: [-0.52, 0, 0], rot: [0, Math.PI / 2, 0] }
+      ]);
+
+    // Tier 4: Eski buzdolabı — dikdörtgen gövde + kapı çizgisi + kulplar
+    case "fridge":
+      return mergeParts([
+        { geo: new THREE.BoxGeometry(1.05, 1.62, 0.85), color: col, pos: [0, 0, 0] },
+        { geo: new THREE.BoxGeometry(1.07, 0.06, 0.87), color: "#475569", pos: [0, 0.28, 0] },
+        { geo: new THREE.BoxGeometry(0.1, 0.36, 0.12), color: "#334155", pos: [0.35, 0.55, 0.46] },
+        { geo: new THREE.BoxGeometry(0.1, 0.56, 0.12), color: "#334155", pos: [0.35, -0.15, 0.46] },
+        { geo: new THREE.BoxGeometry(0.45, 0.35, 0.06), color: "#9a5b32", pos: [-0.2, -0.45, 0.43] }
+      ]);
+
+    // Tier 5: Tekne enkazı — ahşap gövde + kırık direk + yırtık yelken
+    case "boat":
+      return mergeParts([
+        { geo: new THREE.BoxGeometry(1.55, 0.56, 0.92), color: col, pos: [-0.1, -0.1, 0] },
+        { geo: new THREE.ConeGeometry(0.56, 0.82, 4), color: dark, pos: [0.95, -0.08, 0], rot: [0, Math.PI / 4, -Math.PI / 2] },
+        { geo: new THREE.BoxGeometry(1.65, 0.12, 0.98), color: "#d9a066", pos: [-0.06, 0.2, 0] },
+        { geo: new THREE.CylinderGeometry(0.06, 0.08, 1.25, 6), color: "#4a3426", pos: [0.05, 0.72, 0], rot: [0, 0, -0.16] },
+        { geo: new THREE.BoxGeometry(0.58, 0.65, 0.06), color: "#ecece0", pos: [0.35, 0.72, 0.06], rot: [0, 0.2, -0.15] }
+      ]);
+
+    // Tier 5: Hurda araba — şasi + kabin + mavi camlar + 4 tekerlek
+    case "car":
+      return mergeParts([
+        { geo: new THREE.BoxGeometry(1.88, 0.52, 0.98), color: col, pos: [0, -0.05, 0] },
+        { geo: new THREE.BoxGeometry(1.0, 0.46, 0.86), color: dark, pos: [-0.08, 0.42, 0] },
+        { geo: new THREE.BoxGeometry(1.04, 0.32, 0.72), color: "#9ed3e6", pos: [-0.08, 0.42, 0] },
+        { geo: new THREE.BoxGeometry(0.12, 0.18, 0.74), color: "#fde68a", pos: [0.92, -0.02, 0] },
+        { geo: new THREE.CylinderGeometry(0.24, 0.24, 0.2, 10), color: "#1e293b", pos: [0.56, -0.32, 0.48], rot: [Math.PI / 2, 0, 0] },
+        { geo: new THREE.CylinderGeometry(0.24, 0.24, 0.2, 10), color: "#1e293b", pos: [0.56, -0.32, -0.48], rot: [Math.PI / 2, 0, 0] },
+        { geo: new THREE.CylinderGeometry(0.24, 0.24, 0.2, 10), color: "#1e293b", pos: [-0.56, -0.32, 0.48], rot: [Math.PI / 2, 0, 0] },
+        { geo: new THREE.CylinderGeometry(0.24, 0.24, 0.2, 10), color: "#1e293b", pos: [-0.56, -0.32, -0.48], rot: [Math.PI / 2, 0, 0] }
+      ]);
+
+    // Tier 6: Kargo konteyneri — oluklu kızıl kutu + köşe kilitleri + kapı çubukları
+    case "container": {
+      const parts = [
+        { geo: new THREE.BoxGeometry(1.92, 0.94, 0.96), color: col, pos: [0, 0, 0] },
+        { geo: new THREE.BoxGeometry(1.96, 0.12, 1.0), color: dark, pos: [0, 0.46, 0] },
+        { geo: new THREE.BoxGeometry(1.96, 0.12, 1.0), color: dark, pos: [0, -0.46, 0] },
+        { geo: new THREE.BoxGeometry(0.08, 0.82, 0.08), color: "#cbd5e1", pos: [0.97, 0, 0.22] },
+        { geo: new THREE.BoxGeometry(0.08, 0.82, 0.08), color: "#cbd5e1", pos: [0.97, 0, -0.22] }
+      ];
+      for (let i = -3; i <= 3; i++) {
+        parts.push({ geo: new THREE.BoxGeometry(0.11, 0.78, 1.02), color: i % 2 ? dark : light, pos: [i * 0.24, 0, 0] });
+      }
+      return mergeParts(parts);
+    }
+
+    // Tier 6: Petrol tankı — yatay büyük silindir + kemer bantları + üst valf + tehlike elması
+    case "tank":
+      return mergeParts([
+        { geo: new THREE.CylinderGeometry(0.56, 0.56, 1.5, 14), color: col, pos: [0, 0, 0], rot: [0, 0, Math.PI / 2] },
+        { geo: new THREE.SphereGeometry(0.56, 12, 10), color: dark, pos: [0.75, 0, 0] },
+        { geo: new THREE.SphereGeometry(0.56, 12, 10), color: dark, pos: [-0.75, 0, 0] },
+        { geo: new THREE.TorusGeometry(0.58, 0.055, 6, 14), color: "#334155", pos: [0.42, 0, 0], rot: [0, Math.PI / 2, 0] },
+        { geo: new THREE.TorusGeometry(0.58, 0.055, 6, 14), color: "#334155", pos: [-0.42, 0, 0], rot: [0, Math.PI / 2, 0] },
+        { geo: new THREE.CylinderGeometry(0.16, 0.2, 0.28, 8), color: "#475569", pos: [0, 0.64, 0] },
+        { geo: new THREE.BoxGeometry(0.32, 0.32, 0.08), color: "#b91c1c", pos: [0, 0.08, 0.56], rot: [0, 0, Math.PI / 4] }
+      ]);
+
+    default:
+      return mergeParts([{ geo: new THREE.IcosahedronGeometry(0.8, 1), color: col }]);
+  }
+}
+
+// =========================================================================
+// ŞİRİN 3D BALIK & YARDIMCI DOST MODELLERİ (+X yönüne bakar)
+// =========================================================================
+function createCuteFishModel(bodyHex, finHex, stripeHex) {
+  const root = new THREE.Group();
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color: bodyHex, roughness: 0.35, metalness: 0.05 });
+  const finMat = new THREE.MeshStandardMaterial({ color: finHex, roughness: 0.42, metalness: 0.04 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.22, metalness: 0.0 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x082032, roughness: 0.15, metalness: 0.1 });
+
+  // Yuvarlatılmış tombul gövde
+  const body = new THREE.Mesh(new THREE.SphereGeometry(1.0, 20, 14), bodyMat);
+  body.scale.set(1.22, 0.86, 0.74);
+  root.add(body);
+
+  // Mercan / krem şerit (isteğe bağlı, oyuncu balığında belirgin)
+  if (stripeHex) {
+    const stripeMat = new THREE.MeshStandardMaterial({ color: stripeHex, roughness: 0.4 });
+    const stripe = new THREE.Mesh(new THREE.TorusGeometry(0.75, 0.14, 10, 20), stripeMat);
+    stripe.rotation.y = Math.PI / 2;
+    stripe.scale.set(0.98, 1.06, 0.85);
+    stripe.position.set(0.08, 0, 0);
+    root.add(stripe);
+  }
+
+  // Üst sırt yüzgeci (yuvarlatılmış)
+  const dorsal = new THREE.Mesh(new THREE.SphereGeometry(0.48, 12, 10), finMat);
+  dorsal.scale.set(1.25, 0.85, 0.24);
+  dorsal.position.set(-0.08, 0.78, 0);
+  dorsal.rotation.z = 0.28;
+  root.add(dorsal);
+
+  // Kuyruk pivotu (yüzerken sallanır)
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-1.05, 0, 0);
+  const tailGeo = new THREE.SphereGeometry(0.58, 12, 10);
+  const tailTop = new THREE.Mesh(tailGeo, finMat);
+  tailTop.scale.set(1.25, 0.72, 0.22);
+  tailTop.position.set(-0.46, 0.24, 0);
+  tailTop.rotation.z = -0.35;
+  tailPivot.add(tailTop);
+  const tailBot = new THREE.Mesh(tailGeo, finMat);
+  tailBot.scale.set(1.25, 0.72, 0.22);
+  tailBot.position.set(-0.46, -0.24, 0);
+  tailBot.rotation.z = 0.35;
+  tailPivot.add(tailBot);
+  root.add(tailPivot);
+
+  // Yan yüzgeçler (sol ve sağ)
+  const sideFinGeo = new THREE.SphereGeometry(0.36, 10, 8);
+  const finL = new THREE.Mesh(sideFinGeo, finMat);
+  finL.scale.set(1.05, 0.24, 0.78);
+  finL.position.set(0.14, -0.16, 0.72);
+  root.add(finL);
+
+  const finR = new THREE.Mesh(sideFinGeo, finMat);
+  finR.scale.set(1.05, 0.24, 0.78);
+  finR.position.set(0.14, -0.16, -0.72);
+  root.add(finR);
+
+  // Büyük şirin gözler (çift taraflı, ışık yansımalı)
+  const scleraGeo = new THREE.SphereGeometry(0.24, 10, 10);
+  const pupilGeo = new THREE.SphereGeometry(0.13, 8, 8);
+  const glintGeo = new THREE.SphereGeometry(0.05, 6, 6);
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(scleraGeo, whiteMat);
+    eye.position.set(0.62, 0.24, s * 0.46);
+    root.add(eye);
+    const pupil = new THREE.Mesh(pupilGeo, pupilMat);
+    pupil.position.set(0.75, 0.24, s * 0.56);
+    root.add(pupil);
+    const glint = new THREE.Mesh(glintGeo, whiteMat);
+    glint.position.set(0.82, 0.31, s * 0.6);
+    root.add(glint);
+  }
+
+  // Şirin dudak / ağız ucu
+  const mouth = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), finMat);
+  mouth.scale.set(0.8, 0.65, 1.25);
+  mouth.position.set(1.16, -0.06, 0);
+  root.add(mouth);
+
+  return { root, tailPivot, finL, finR };
+}
+
+function createCrabModel(hexColor) {
+  const root = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color: hexColor, roughness: 0.4 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: shadeColor(hexColor, 0.7), roughness: 0.45 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.2 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x082032, roughness: 0.2 });
+
+  const shell = new THREE.Mesh(new THREE.SphereGeometry(0.9, 14, 10), bodyMat);
+  shell.scale.set(0.95, 0.58, 1.15);
+  root.add(shell);
+
+  // Kıskaçlar
+  const clawL = new THREE.Group();
+  clawL.position.set(0.62, 0.05, 0.68);
+  const clawGeo = new THREE.SphereGeometry(0.36, 10, 8);
+  const clmL = new THREE.Mesh(clawGeo, bodyMat);
+  clmL.scale.set(1.3, 0.72, 0.85);
+  clmL.position.set(0.32, 0, 0.05);
+  clawL.add(clmL);
+  root.add(clawL);
+
+  const clawR = new THREE.Group();
+  clawR.position.set(0.62, 0.05, -0.68);
+  const clmR = new THREE.Mesh(clawGeo, bodyMat);
+  clmR.scale.set(1.3, 0.72, 0.85);
+  clmR.position.set(0.32, 0, -0.05);
+  clawR.add(clmR);
+  root.add(clawR);
+
+  // 6 küçük bacak
+  const legs = [];
+  const legGeo = new THREE.CapsuleGeometry(0.08, 0.5, 4, 6);
+  for (const s of [-1, 1]) {
+    for (let k = -1; k <= 1; k++) {
+      const leg = new THREE.Mesh(legGeo, darkMat);
+      leg.position.set(k * 0.34, -0.2, s * 0.95);
+      leg.rotation.x = s * 1.15;
+      root.add(leg);
+      legs.push({ mesh: leg, side: s, idx: k });
+    }
+  }
+
+  // Göz sapları + gözler
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 8), whiteMat);
+    eye.position.set(0.55, 0.42, s * 0.3);
+    root.add(eye);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.1, 6, 6), pupilMat);
+    pupil.position.set(0.68, 0.44, s * 0.34);
+    root.add(pupil);
+  }
+
+  return { root, kind: "crab", clawL, clawR, legs };
+}
+
+function createMantaModel(hexColor) {
+  const root = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color: hexColor, roughness: 0.35, metalness: 0.06 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: shadeColor(hexColor, 0.65), roughness: 0.45 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.2 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x082032, roughness: 0.2 });
+
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.85, 14, 10), bodyMat);
+  body.scale.set(1.35, 0.34, 0.85);
+  root.add(body);
+
+  // Kanat pivotları
+  const wingGeo = new THREE.ConeGeometry(0.78, 1.55, 6);
+  const wingL = new THREE.Group();
+  wingL.position.set(0.05, 0, 0.35);
+  const wMeshL = new THREE.Mesh(wingGeo, bodyMat);
+  wMeshL.scale.set(1.15, 1.0, 0.24);
+  wMeshL.rotation.set(Math.PI / 2, 0, 0.28);
+  wMeshL.position.set(-0.15, 0, 0.72);
+  wingL.add(wMeshL);
+  root.add(wingL);
+
+  const wingR = new THREE.Group();
+  wingR.position.set(0.05, 0, -0.35);
+  const wMeshR = new THREE.Mesh(wingGeo, bodyMat);
+  wMeshR.scale.set(1.15, 1.0, 0.24);
+  wMeshR.rotation.set(-Math.PI / 2, 0, 0.28);
+  wMeshR.position.set(-0.15, 0, -0.72);
+  wingR.add(wMeshR);
+  root.add(wingR);
+
+  // Uzun ince kuyruk
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-0.95, 0, 0);
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.11, 1.45, 6), darkMat);
+  tail.rotation.z = Math.PI / 2;
+  tail.position.set(-0.7, 0, 0);
+  tailPivot.add(tail);
+  root.add(tailPivot);
+
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), whiteMat);
+    eye.position.set(0.72, 0.16, s * 0.3);
+    root.add(eye);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.07, 6, 6), pupilMat);
+    pupil.position.set(0.8, 0.19, s * 0.33);
+    root.add(pupil);
+  }
+
+  return { root, kind: "manta", wingL, wingR, tailPivot };
+}
+
+function createTurtleModel(hexColor) {
+  const root = new THREE.Group();
+  const shellMat = new THREE.MeshStandardMaterial({ color: hexColor, roughness: 0.45 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: shadeColor(hexColor, 0.62), roughness: 0.5 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: shadeColor(hexColor, 0.82), roughness: 0.4 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x082032, roughness: 0.2 });
+
+  const shell = new THREE.Mesh(new THREE.SphereGeometry(0.92, 14, 10), shellMat);
+  shell.scale.set(1.06, 0.58, 0.88);
+  shell.position.set(0, 0.1, 0);
+  root.add(shell);
+
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.86, 0.12, 8, 16), rimMat);
+  rim.rotation.x = Math.PI / 2;
+  rim.scale.set(1.06, 0.88, 1);
+  root.add(rim);
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.36, 10, 8), skinMat);
+  head.scale.set(1.15, 0.9, 0.95);
+  head.position.set(1.08, 0.05, 0);
+  root.add(head);
+
+  for (const s of [-1, 1]) {
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.08, 6, 6), pupilMat);
+    pupil.position.set(1.3, 0.14, s * 0.22);
+    root.add(pupil);
+  }
+
+  const flippers = [];
+  const flipGeo = new THREE.SphereGeometry(0.36, 8, 8);
+  const coords = [[0.48, 1], [0.48, -1], [-0.52, 1], [-0.52, -1]];
+  coords.forEach(([fx, s], i) => {
+    const fl = new THREE.Mesh(flipGeo, skinMat);
+    fl.scale.set(1.35, 0.22, 0.65);
+    fl.position.set(fx, -0.08, s * 0.86);
+    root.add(fl);
+    flippers.push({ mesh: fl, side: s, idx: i });
+  });
+
+  return { root, kind: "turtle", flippers };
+}
+
+// =========================================================================
+// ANA 3D RENDERER SINIFI
 // =========================================================================
 class Renderer {
   constructor(canvas, cfg) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
     this.cfg = cfg;
-    this.sprites = new Map();
-    this.W = 0; this.H = 0; this.DPR = 1;
+    this.W = window.innerWidth || 800;
+    this.H = window.innerHeight || 600;
+    this.DPR = 1;
     this.decorBiome = -1;
-    this.decor = []; this.far = [];
-    this.bubbles = [];
-    this._bg = null; this._bgKey = ""; this._vig = null; this._vigKey = "";
-    const ws = cfg.settings.worldSize, rng = mulberry32(77);
-    for (let i = 0; i < 45; i++) {
-      this.bubbles.push({ x: (rng() - 0.5) * ws, y: (rng() - 0.5) * ws, r: 2 + rng() * 4.5, s: 16 + rng() * 28, w: rng() * TAU });
+    this._time = 0;
+
+    // 2D Overlay canvas (uçan +kabuk metinleri, kilit rozetleri, dokunmatik joystick)
+    this.overlay = document.getElementById("uiOverlay");
+    if (!this.overlay) {
+      this.overlay = document.createElement("canvas");
+      this.overlay.className = "ui-overlay";
+      canvas.insertAdjacentElement("afterend", this.overlay);
+    }
+    this.octx = this.overlay.getContext("2d");
+
+    // ---- Three.js WebGLRenderer (DOĞRUDAN RENDER, EffectComposer YOK) ----
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: "high-performance",
+      alpha: false
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 0.95;
+
+    this.scene = new THREE.Scene();
+    const b0 = cfg.biomes[0];
+    this.scene.background = new THREE.Color(b0.bgTop);
+    this.scene.fog = new THREE.FogExp2(b0.bgBot, 0.008);
+
+    // Kamera (3D yarı üstten / izometrik takip)
+    this.camera = new THREE.PerspectiveCamera(44, this.W / Math.max(1, this.H), 1, 420);
+    this.camera.position.set(0, 44, 50);
+    this.camera.lookAt(0, SWIM_Y * 0.65, 19);
+
+    // Işıklar (Hemisphere + yumuşak Directional)
+    this.hemiLight = new THREE.HemisphereLight(0x48cae4, 0x082436, 0.85);
+    this.scene.add(this.hemiLight);
+
+    this.dirLight = new THREE.DirectionalLight(0xfff3d6, 1.1);
+    this.dirLight.position.set(35, 85, 45);
+    this.scene.add(this.dirLight);
+
+    // Yardımcı geçici nesneler (GC sıfır)
+    this._dummy = new THREE.Object3D();
+    this._color = new THREE.Color();
+    this._vec3 = new THREE.Vector3();
+    this._ndc = new THREE.Vector2();
+    this._raycaster = new THREE.Raycaster();
+    this._swimPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -SWIM_Y);
+    this._hitPt = new THREE.Vector3();
+    this._lastViewOffY = null;
+
+    // Paylaşımlı dokular
+    this._sandTex = createSandTexture();
+    this._currentTex = createCurrentTexture();
+    this._shadowTex = createShadowTexture();
+
+    // Sahne bileşenleri
+    this._initSeafloor();
+    this._initCurrents();
+    this._initStation();
+    this._initBubbles();
+    this._initTrashInstances();
+    this._initParticles();
+    this._initShadows();
+    this._initPlayer();
+
+    // Biyom dekor grubu + animasyon listesi
+    this.biomeGroup = new THREE.Group();
+    this.scene.add(this.biomeGroup);
+    this._swayItems = [];
+    this._floatItems = [];
+
+    // Yardımcı dost 3D model havuzu (helper nesnesi -> model)
+    this.helperGroup = new THREE.Group();
+    this.scene.add(this.helperGroup);
+    this._helperModels = new Map();
+  }
+
+  // ---------------- deniz tabanı & dünya sınırı ----------------
+  _initSeafloor() {
+    const size = this.cfg.settings.worldSize * SCALE * 1.55;
+    const geo = new THREE.PlaneGeometry(size, size, 72, 72);
+    geo.rotateX(-Math.PI / 2);
+
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      pos.setY(i, seafloorY(x, z));
+    }
+    geo.computeVertexNormals();
+
+    this.sandMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(this.cfg.biomes[0].sand),
+      map: this._sandTex,
+      roughness: 0.9,
+      metalness: 0.0
+    });
+    const floor = new THREE.Mesh(geo, this.sandMat);
+    floor.position.y = 0;
+    this.scene.add(floor);
+
+    // Oynanabilir alan sınır şamandıraları
+    const lim = this.cfg.settings.worldSize * 0.47 * SCALE;
+    const buoyGeo = new THREE.CylinderGeometry(0.45, 0.65, 2.2, 8);
+    const buoyMat = new THREE.MeshStandardMaterial({ color: 0x38e4c5, emissive: 0x0e7490, emissiveIntensity: 0.35, roughness: 0.5 });
+    const perSide = 14;
+    const buoys = new THREE.InstancedMesh(buoyGeo, buoyMat, perSide * 4);
+    let idx = 0;
+    const d = this._dummy;
+    for (let i = 0; i < perSide; i++) {
+      const t = -lim + (i / perSide) * (lim * 2);
+      const pts = [[t, -lim], [lim, t], [-t, lim], [-lim, -t]];
+      for (const [bx, bz] of pts) {
+        d.position.set(bx, seafloorY(bx, bz) + 1.1, bz);
+        d.rotation.set(0, 0, 0);
+        d.scale.set(1, 1, 1);
+        d.updateMatrix();
+        buoys.setMatrixAt(idx++, d.matrix);
+      }
+    }
+    buoys.instanceMatrix.needsUpdate = true;
+    this.scene.add(buoys);
+  }
+
+  // ---------------- okyanus akıntıları ----------------
+  _initCurrents() {
+    this._currentMats = [];
+    for (const cu of this.cfg.currents) {
+      const len3 = cu.len * SCALE;
+      const wid3 = cu.width * SCALE;
+      const tex = this._currentTex.clone();
+      tex.needsUpdate = true;
+      tex.repeat.set(Math.max(2, Math.round(len3 / 12)), 1);
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      this._currentMats.push(mat);
+
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(len3, wid3), mat);
+      mesh.rotation.x = -Math.PI / 2;
+      const ang = Math.atan2(cu.dy, cu.dx);
+      const cx = (cu.x + cu.dx * cu.len * 0.5) * SCALE;
+      const cz = (cu.y + cu.dy * cu.len * 0.5) * SCALE;
+      mesh.position.set(cx, 0.95, cz);
+      mesh.rotation.z = -ang;
+      this.scene.add(mesh);
     }
   }
 
+  // ---------------- 3D Mercan Geri Dönüşüm İstasyonu ----------------
+  _initStation() {
+    const ST = this.cfg.tuning.station;
+    const g = new THREE.Group();
+    g.position.set(ST.x * SCALE, 0, ST.y * SCALE);
+    this.stationGroup = g;
+    this.scene.add(g);
+
+    const accentHex = this.cfg.biomes[0].accent;
+    this.stationAccentMat = new THREE.MeshStandardMaterial({
+      color: accentHex,
+      emissive: accentHex,
+      emissiveIntensity: 0.55,
+      roughness: 0.3
+    });
+
+    // Taş platform (2 basamak)
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x1b4d5c, roughness: 0.85, metalness: 0.05 });
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(7.2, 8.2, 1.0, 24), stoneMat);
+    base.position.y = 0.5;
+    g.add(base);
+
+    const topPad = new THREE.Mesh(new THREE.CylinderGeometry(6.1, 6.5, 0.5, 24), new THREE.MeshStandardMaterial({ color: 0x266578, roughness: 0.75 }));
+    topPad.position.y = 1.2;
+    g.add(topPad);
+
+    const padRim = new THREE.Mesh(new THREE.TorusGeometry(6.3, 0.16, 8, 32), this.stationAccentMat);
+    padRim.rotation.x = Math.PI / 2;
+    padRim.position.y = 1.38;
+    g.add(padRim);
+
+    // Dış enerji dolum halkası (ST.radius * SCALE)
+    const zoneR = ST.radius * SCALE;
+    this.stationRing = new THREE.Group();
+    this.stationRing.position.y = 0.32;
+    const segMat = new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.42, depthWrite: false });
+    this.stationRingMat = segMat;
+    const segCount = 16;
+    const arcGeo = new THREE.RingGeometry(zoneR - 0.35, zoneR, 6, 1, 0, (TAU / segCount) * 0.58);
+    arcGeo.rotateX(-Math.PI / 2);
+    for (let i = 0; i < segCount; i++) {
+      const m = new THREE.Mesh(arcGeo, segMat);
+      m.rotation.y = (i / segCount) * TAU;
+      this.stationRing.add(m);
+    }
+    g.add(this.stationRing);
+
+    // 3 renkli geri dönüşüm kutusu (Mavi, Yeşil, Sarı)
+    const binSpec = [
+      { x: -3.2, z: 0.6, rot: 0.22, col: 0x3b82f6 },
+      { x: 0, z: -0.9, rot: 0, col: 0x22c55e },
+      { x: 3.2, z: 0.6, rot: -0.22, col: 0xfacc15 }
+    ];
+    const badgeMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 });
+    for (const b of binSpec) {
+      const bin = new THREE.Group();
+      bin.position.set(b.x, 1.45, b.z);
+      bin.rotation.y = b.rot;
+
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(2.1, 2.7, 1.7),
+        new THREE.MeshStandardMaterial({ color: b.col, roughness: 0.42 })
+      );
+      body.position.y = 1.35;
+      bin.add(body);
+
+      const lid = new THREE.Mesh(
+        new THREE.BoxGeometry(2.36, 0.45, 1.95),
+        new THREE.MeshStandardMaterial({ color: shadeColor(b.col, 0.7), roughness: 0.45 })
+      );
+      lid.position.y = 2.85;
+      bin.add(lid);
+
+      const badge = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.09, 6, 12), badgeMat);
+      badge.position.set(0, 1.45, 0.88);
+      bin.add(badge);
+
+      g.add(bin);
+    }
+
+    // Platform kenar mercanları
+    const coralColors = [0xff6b9d, 0xff9f43, 0xf368e0, 0xff7b7b];
+    const coralSpots = [[-6.0, 2.2], [6.0, 2.0], [-5.2, -3.4], [5.4, -3.2], [-2.5, 4.8], [2.8, 4.6]];
+    coralSpots.forEach(([cx, cz], i) => {
+      const cm = new THREE.MeshStandardMaterial({ color: coralColors[i % coralColors.length], roughness: 0.6 });
+      const c1 = new THREE.Mesh(new THREE.SphereGeometry(0.75, 10, 8), cm);
+      c1.position.set(cx, 1.15, cz);
+      g.add(c1);
+      const c2 = new THREE.Mesh(new THREE.SphereGeometry(0.5, 8, 8), cm);
+      c2.position.set(cx + 0.55, 1.55, cz - 0.3);
+      g.add(c2);
+    });
+
+    // Üstte dönen 3D parlayan geri dönüşüm amblemi (3 oklu halka)
+    this.recycleEmblem = new THREE.Group();
+    this.recycleEmblem.position.set(0, 7.2, 0);
+    for (let i = 0; i < 3; i++) {
+      const arm = new THREE.Group();
+      arm.rotation.z = (i * TAU) / 3;
+      const arc = new THREE.Mesh(new THREE.TorusGeometry(1.45, 0.19, 8, 14, (TAU / 3) * 0.68), this.stationAccentMat);
+      arm.add(arc);
+      const endAng = (TAU / 3) * 0.68;
+      const head = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.68, 6), this.stationAccentMat);
+      head.position.set(Math.cos(endAng) * 1.45, Math.sin(endAng) * 1.45, 0);
+      head.rotation.z = endAng;
+      arm.add(head);
+      this.recycleEmblem.add(arm);
+    }
+    g.add(this.recycleEmblem);
+  }
+
+  // ---------------- ortam baloncukları ----------------
+  _initBubbles() {
+    const ws = this.cfg.settings.worldSize * SCALE * 0.9;
+    const rng = mulberry32(77);
+    this.bubbles = [];
+    const count = 80;
+    for (let i = 0; i < count; i++) {
+      this.bubbles.push({
+        x: (rng() - 0.5) * ws,
+        y: rng() * 14,
+        z: (rng() - 0.5) * ws,
+        r: 0.14 + rng() * 0.24,
+        speed: 1.2 + rng() * 2.1,
+        w: rng() * TAU
+      });
+    }
+    const geo = new THREE.SphereGeometry(1, 8, 6);
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xd8faff,
+      emissive: 0x48cae4,
+      emissiveIntensity: 0.25,
+      transparent: true,
+      opacity: 0.45,
+      roughness: 0.15
+    });
+    this.bubbleMesh = new THREE.InstancedMesh(geo, mat, count);
+    this.bubbleMesh.frustumCulled = false;
+    this.scene.add(this.bubbleMesh);
+  }
+
+  // ---------------- 3D Çöp InstancedMesh havuzları ----------------
+  _initTrashInstances() {
+    const maxTrash = Math.max(300, this.cfg.settings.maxActiveTrash + 20);
+    this._trashMatNormal = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.46,
+      metalness: 0.1
+    });
+    this._trashMatGolden = new THREE.MeshStandardMaterial({
+      color: 0xffd166,
+      emissive: 0xb45309,
+      emissiveIntensity: 0.45,
+      roughness: 0.24,
+      metalness: 0.55
+    });
+
+    this.trashPools = new Map();
+    for (const def of this.cfg.trashTypes) {
+      const geo = buildTrashGeometry(def.shape, def.color);
+      const normal = new THREE.InstancedMesh(geo, this._trashMatNormal, maxTrash);
+      normal.frustumCulled = false;
+      normal.count = 0;
+      this.scene.add(normal);
+
+      const golden = new THREE.InstancedMesh(geo, this._trashMatGolden, 48);
+      golden.frustumCulled = false;
+      golden.count = 0;
+      this.scene.add(golden);
+
+      this.trashPools.set(def.id, { normal, golden, nCount: 0, gCount: 0 });
+    }
+  }
+
+  // ---------------- parçacıklar (InstancedMesh) ----------------
+  _initParticles() {
+    this._maxParticles = 280;
+    const geo = new THREE.SphereGeometry(1, 6, 6);
+    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.particleMesh = new THREE.InstancedMesh(geo, mat, this._maxParticles);
+    this.particleMesh.frustumCulled = false;
+    this.particleMesh.count = 0;
+    this.scene.add(this.particleMesh);
+  }
+
+  // ---------------- deniz tabanı temas gölgeleri (InstancedMesh) ----------------
+  _initShadows() {
+    this._maxShadows = 360;
+    const geo = new THREE.PlaneGeometry(2.4, 2.4);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      map: this._shadowTex,
+      transparent: true,
+      depthWrite: false
+    });
+    this.shadowMesh = new THREE.InstancedMesh(geo, mat, this._maxShadows);
+    this.shadowMesh.frustumCulled = false;
+    this.shadowMesh.count = 0;
+    this.scene.add(this.shadowMesh);
+  }
+
+  // ---------------- 3D Oyuncu Balığı + Yön Göstergesi ----------------
+  _initPlayer() {
+    this.playerModel = createCuteFishModel(0xffb703, 0xff9f1c, 0xfff3d6);
+    this.scene.add(this.playerModel.root);
+
+    // Dash sırasında parlayan su halkası
+    const dashGeo = new THREE.TorusGeometry(1.55, 0.12, 8, 24);
+    const dashMat = new THREE.MeshBasicMaterial({ color: 0x90f1ff, transparent: true, opacity: 0.7 });
+    this.dashRing = new THREE.Mesh(dashGeo, dashMat);
+    this.dashRing.rotation.y = Math.PI / 2;
+    this.dashRing.visible = false;
+    this.playerModel.root.add(this.dashRing);
+
+    // 3D Yön göstergesi (dokunmatik / fare basılıyken balığın önünde yay + 3 baloncuk)
+    this.dirGroup = new THREE.Group();
+    this.dirGroup.visible = false;
+    const arcGeo = new THREE.RingGeometry(1.0, 1.18, 16, 1, -0.55, 1.1);
+    arcGeo.rotateX(-Math.PI / 2);
+    this.dirArc = new THREE.Mesh(arcGeo, new THREE.MeshBasicMaterial({
+      color: 0xbefaff, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false
+    }));
+    this.dirGroup.add(this.dirArc);
+    this.dirDots = [];
+    const dotGeo = new THREE.SphereGeometry(0.28, 8, 6);
+    for (let i = 0; i < 3; i++) {
+      const dot = new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0xd8fcff, transparent: true, opacity: 0.65 }));
+      this.dirGroup.add(dot);
+      this.dirDots.push(dot);
+    }
+    this.scene.add(this.dirGroup);
+  }
+
+  _disposeObject(root) {
+    const geos = new Set();
+    const mats = new Set();
+    root.traverse(obj => {
+      if (obj.geometry) geos.add(obj.geometry);
+      if (obj.material) {
+        if (Array.isArray(obj.material)) obj.material.forEach(m => mats.add(m));
+        else mats.add(obj.material);
+      }
+    });
+    geos.forEach(g => g.dispose());
+    mats.forEach(m => m.dispose());
+  }
+
+  // ---------------- Biyom 3D Dekoru ----------------
+  setBiome(b) {
+    this.decorBiome = b.id;
+
+    // Arka plan, sis ve deniz tabanı rengi (istenen ışık/renk kuralları)
+    this.scene.background = new THREE.Color(b.bgTop);
+    this.scene.fog = new THREE.FogExp2(b.bgBot, 0.008);
+    this.sandMat.color.set(b.sand);
+
+    // İstasyon vurgu rengi
+    this.stationAccentMat.color.set(b.accent);
+    this.stationAccentMat.emissive.set(b.accent);
+    this.stationRingMat.color.set(b.accent);
+
+    // Önceki biyom dekorlarını temizle
+    const oldGeos = new Set(), oldMats = new Set();
+    while (this.biomeGroup.children.length > 0) {
+      const child = this.biomeGroup.children.pop();
+      child.traverse(obj => {
+        if (obj.geometry) oldGeos.add(obj.geometry);
+        if (obj.material) {
+          if (Array.isArray(obj.material)) obj.material.forEach(m => oldMats.add(m));
+          else oldMats.add(obj.material);
+        }
+      });
+    }
+    oldGeos.forEach(g => g.dispose());
+    oldMats.forEach(m => m.dispose());
+    this._swayItems = [];
+    this._floatItems = [];
+
+    const rng = mulberry32(9001 + b.id * 131);
+    const R = this.cfg.settings.worldSize * 0.45 * SCALE;
+    const pickPos = (minCenter = 15) => {
+      for (let i = 0; i < 12; i++) {
+        const x = (rng() * 2 - 1) * R;
+        const z = (rng() * 2 - 1) * R;
+        if (Math.hypot(x, z) > minCenter) return [x, z];
+      }
+      return [R * 0.6, R * 0.6];
+    };
+
+    const addRocks = (n, hex) => {
+      const geo = new THREE.DodecahedronGeometry(1, 1);
+      const mat = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.92, metalness: 0.02 });
+      const im = new THREE.InstancedMesh(geo, mat, n);
+      const d = this._dummy;
+      for (let i = 0; i < n; i++) {
+        const [x, z] = pickPos(16);
+        const s = 1.4 + rng() * 2.4;
+        d.position.set(x, seafloorY(x, z) + s * 0.25, z);
+        d.rotation.set(rng() * 0.4, rng() * TAU, rng() * 0.4);
+        d.scale.set(s * 1.25, s * 0.62, s * 0.95);
+        d.updateMatrix();
+        im.setMatrixAt(i, d.matrix);
+      }
+      im.instanceMatrix.needsUpdate = true;
+      this.biomeGroup.add(im);
+    };
+
+    const addSeagrass = (n, hueMin, hueRange, hMin, hMax) => {
+      const blade = new THREE.ConeGeometry(0.28, 1.0, 5);
+      blade.translate(0, 0.5, 0);
+      const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+      const im = new THREE.InstancedMesh(blade, mat, n * 3);
+      const d = this._dummy, c = new THREE.Color();
+      let idx = 0;
+      for (let i = 0; i < n; i++) {
+        const [x, z] = pickPos(15);
+        const baseY = seafloorY(x, z);
+        const h = hMin + rng() * (hMax - hMin);
+        c.setHSL((hueMin + rng() * hueRange) / 360, 0.56, 0.42);
+        for (let k = 0; k < 3; k++) {
+          d.position.set(x + (k - 1) * 0.42, baseY - 0.05, z + ((k % 2) - 0.5) * 0.35);
+          d.rotation.set((rng() - 0.5) * 0.25, rng() * TAU, (k - 1) * 0.18);
+          d.scale.set(1.0, h * (0.75 + rng() * 0.45), 1.0);
+          d.updateMatrix();
+          im.setMatrixAt(idx, d.matrix);
+          im.setColorAt(idx, c);
+          idx++;
+        }
+      }
+      im.instanceMatrix.needsUpdate = true;
+      if (im.instanceColor) im.instanceColor.needsUpdate = true;
+      this.biomeGroup.add(im);
+    };
+
+    if (b.decor === "reef") {
+      addRocks(22, 0x2d5460);
+      addSeagrass(46, 115, 45, 2.2, 4.4);
+
+      // Dallı 3D mercan kümeleri
+      const coralGeo = mergeParts([
+        { geo: new THREE.CylinderGeometry(0.26, 0.42, 2.4, 7), color: 0xffffff, pos: [0, 1.2, 0] },
+        { geo: new THREE.CylinderGeometry(0.2, 0.32, 1.8, 7), color: 0xffe4e6, pos: [0.65, 1.7, 0.2], rot: [0.15, 0, -0.58] },
+        { geo: new THREE.CylinderGeometry(0.2, 0.3, 1.7, 7), color: 0xffe4e6, pos: [-0.62, 1.65, -0.22], rot: [-0.18, 0, 0.55] },
+        { geo: new THREE.SphereGeometry(0.32, 8, 6), color: 0xffffff, pos: [0, 2.45, 0] },
+        { geo: new THREE.SphereGeometry(0.26, 8, 6), color: 0xffffff, pos: [1.1, 2.4, 0.35] },
+        { geo: new THREE.SphereGeometry(0.26, 8, 6), color: 0xffffff, pos: [-1.05, 2.35, -0.35] }
+      ]);
+      const coralMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52 });
+      const corals = new THREE.InstancedMesh(coralGeo, coralMat, 60);
+      const d = this._dummy, c = new THREE.Color();
+      const coralPalette = [0xff5d8f, 0xff7b54, 0xf72585, 0xff9f1c, 0xc77dff, 0xff6b6b];
+      for (let i = 0; i < 60; i++) {
+        const [x, z] = pickPos(16);
+        const s = 0.9 + rng() * 1.15;
+        d.position.set(x, seafloorY(x, z) - 0.05, z);
+        d.rotation.set(0, rng() * TAU, 0);
+        d.scale.set(s, s, s);
+        d.updateMatrix();
+        corals.setMatrixAt(i, d.matrix);
+        c.setHex(coralPalette[Math.floor(rng() * coralPalette.length)]);
+        corals.setColorAt(i, c);
+      }
+      corals.instanceMatrix.needsUpdate = true;
+      corals.instanceColor.needsUpdate = true;
+      this.biomeGroup.add(corals);
+
+      // Denizyıldızları
+      const starParts = [];
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 5) * TAU;
+        starParts.push({
+          geo: new THREE.ConeGeometry(0.28, 1.1, 5),
+          color: 0xff7f50,
+          pos: [Math.cos(a) * 0.45, 0.14, Math.sin(a) * 0.45],
+          rot: [0, -a, -Math.PI / 2]
+        });
+      }
+      const starGeo = mergeParts(starParts);
+      const starMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 });
+      const stars = new THREE.InstancedMesh(starGeo, starMat, 20);
+      for (let i = 0; i < 20; i++) {
+        const [x, z] = pickPos(15);
+        const s = 0.9 + rng() * 0.8;
+        d.position.set(x, seafloorY(x, z) + 0.14, z);
+        d.rotation.set(0, rng() * TAU, 0);
+        d.scale.set(s, s, s);
+        d.updateMatrix();
+        stars.setMatrixAt(i, d.matrix);
+      }
+      stars.instanceMatrix.needsUpdate = true;
+      this.biomeGroup.add(stars);
+
+    } else if (b.decor === "kelp") {
+      addRocks(18, 0x26443d);
+      addSeagrass(36, 105, 45, 2.5, 5.2);
+
+      const stalkGeo = new THREE.CylinderGeometry(0.18, 0.28, 11, 6);
+      stalkGeo.translate(0, 5.5, 0);
+      const leafGeo = new THREE.SphereGeometry(0.75, 8, 6);
+      const kelpParts = [{ geo: stalkGeo, color: 0x2d6a4f }];
+      for (let k = 1; k <= 6; k++) {
+        const side = k % 2 ? 1 : -1;
+        kelpParts.push({
+          geo: leafGeo,
+          color: k % 2 ? 0x40916c : 0x52b788,
+          pos: [side * 0.72, k * 1.55, 0],
+          rot: [0, side * 0.3, -side * 0.45],
+          scale: [1.3, 0.28, 0.65]
+        });
+      }
+      const kelpGeo = mergeParts(kelpParts);
+      stalkGeo.dispose(); leafGeo.dispose();
+      const kelpMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.68 });
+      for (let i = 0; i < 42; i++) {
+        const [x, z] = pickPos(17);
+        const mesh = new THREE.Mesh(kelpGeo, kelpMat);
+        mesh.position.set(x, seafloorY(x, z) - 0.1, z);
+        const s = 0.7 + rng() * 0.85;
+        mesh.scale.set(s, s * (0.9 + rng() * 0.5), s);
+        mesh.rotation.y = rng() * TAU;
+        this.biomeGroup.add(mesh);
+        this._swayItems.push({ obj: mesh, ph: rng() * TAU, amp: 0.09, baseZ: 0 });
+      }
+
+    } else if (b.decor === "wreck") {
+      addRocks(22, 0x3b4852);
+      addSeagrass(18, 110, 40, 2.0, 3.8);
+
+      const ribParts = [{ geo: new THREE.BoxGeometry(10, 0.7, 0.9), color: 0x4a3426, pos: [0, 0.35, 0] }];
+      for (let k = -2; k <= 2; k++) {
+        ribParts.push({ geo: new THREE.TorusGeometry(2.6, 0.25, 6, 10, Math.PI * 0.62), color: 0x5c4033, pos: [k * 2.0, 0.2, 0], rot: [0, Math.PI / 2, 0.2] });
+      }
+      const ribGeo = mergeParts(ribParts);
+      const ribMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88 });
+      const ribs = new THREE.InstancedMesh(ribGeo, ribMat, 14);
+      const d = this._dummy;
+      for (let i = 0; i < 14; i++) {
+        const [x, z] = pickPos(20);
+        const s = 0.8 + rng() * 0.75;
+        d.position.set(x, seafloorY(x, z) - 0.1, z);
+        d.rotation.set(0, rng() * TAU, 0);
+        d.scale.set(s, s, s);
+        d.updateMatrix();
+        ribs.setMatrixAt(i, d.matrix);
+      }
+      ribs.instanceMatrix.needsUpdate = true;
+      this.biomeGroup.add(ribs);
+
+      const crateGeo = new THREE.BoxGeometry(2.1, 2.1, 2.1);
+      const crateMat = new THREE.MeshStandardMaterial({ color: 0x6b4c35, roughness: 0.85 });
+      const crates = new THREE.InstancedMesh(crateGeo, crateMat, 22);
+      for (let i = 0; i < 22; i++) {
+        const [x, z] = pickPos(16);
+        const s = 0.75 + rng() * 0.7;
+        d.position.set(x, seafloorY(x, z) + s * 0.85, z);
+        d.rotation.set((rng() - 0.5) * 0.3, rng() * TAU, (rng() - 0.5) * 0.3);
+        d.scale.set(s, s, s);
+        d.updateMatrix();
+        crates.setMatrixAt(i, d.matrix);
+      }
+      crates.instanceMatrix.needsUpdate = true;
+      this.biomeGroup.add(crates);
+
+    } else if (b.decor === "deep") {
+      addRocks(24, 0x262942);
+
+      const crysGeo = mergeParts([
+        { geo: new THREE.ConeGeometry(0.65, 3.8, 5), color: 0xc084fc, pos: [0, 1.9, 0] },
+        { geo: new THREE.ConeGeometry(0.48, 2.7, 5), color: 0x38bdf8, pos: [0.8, 1.3, 0.3], rot: [0.15, 0.4, -0.28] },
+        { geo: new THREE.ConeGeometry(0.45, 2.4, 5), color: 0xe879f9, pos: [-0.75, 1.15, -0.3], rot: [-0.15, -0.3, 0.32] }
+      ]);
+      const crysMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        emissive: 0x7e22ce,
+        emissiveIntensity: 0.55,
+        roughness: 0.25,
+        metalness: 0.2
+      });
+      const crystals = new THREE.InstancedMesh(crysGeo, crysMat, 30);
+      const d = this._dummy;
+      for (let i = 0; i < 30; i++) {
+        const [x, z] = pickPos(16);
+        const s = 0.8 + rng() * 1.1;
+        d.position.set(x, seafloorY(x, z) - 0.1, z);
+        d.rotation.set(0, rng() * TAU, 0);
+        d.scale.set(s, s, s);
+        d.updateMatrix();
+        crystals.setMatrixAt(i, d.matrix);
+      }
+      crystals.instanceMatrix.needsUpdate = true;
+      this.biomeGroup.add(crystals);
+
+      const domeGeo = new THREE.SphereGeometry(1.1, 12, 8, 0, TAU, 0, Math.PI * 0.58);
+      const tentGeo = new THREE.CylinderGeometry(0.05, 0.03, 2.2, 5);
+      const jellyParts = [{ geo: domeGeo, color: 0xffffff, pos: [0, 0, 0] }];
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 5) * TAU;
+        jellyParts.push({ geo: tentGeo, color: 0xe0f2fe, pos: [Math.cos(a) * 0.5, -1.0, Math.sin(a) * 0.5] });
+      }
+      const jellyGeo = mergeParts(jellyParts);
+      domeGeo.dispose(); tentGeo.dispose();
+      for (let i = 0; i < 16; i++) {
+        const [x, z] = pickPos(18);
+        const col = new THREE.Color().setHSL((180 + rng() * 130) / 360, 0.85, 0.65);
+        const mat = new THREE.MeshStandardMaterial({
+          color: col, emissive: col, emissiveIntensity: 0.5, transparent: true, opacity: 0.62, roughness: 0.2
+        });
+        const j = new THREE.Mesh(jellyGeo, mat);
+        const baseY = 5.5 + rng() * 4.5;
+        j.position.set(x, baseY, z);
+        const s = 0.7 + rng() * 0.7;
+        j.scale.set(s, s, s);
+        this.biomeGroup.add(j);
+        this._floatItems.push({ obj: j, baseY, ph: rng() * TAU, amp: 1.1, rotSpeed: 0.25 });
+      }
+
+    } else if (b.decor === "plastic") {
+      addRocks(16, 0x4b4a42);
+
+      const bagGeo = new THREE.DodecahedronGeometry(1.1, 1);
+      const bagMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.36, roughness: 0.4 });
+      for (let i = 0; i < 22; i++) {
+        const [x, z] = pickPos(16);
+        const m = new THREE.Mesh(bagGeo, bagMat);
+        const baseY = 1.4 + rng() * 3.5;
+        m.position.set(x, baseY, z);
+        const s = 0.7 + rng() * 0.8;
+        m.scale.set(s * 0.8, s * 1.2, s * 0.6);
+        this.biomeGroup.add(m);
+        this._floatItems.push({ obj: m, baseY, ph: rng() * TAU, amp: 0.65, rotSpeed: 0.45 });
+      }
+
+      const foamGeo = new THREE.BoxGeometry(1.5, 0.45, 1.1);
+      const foamMat = new THREE.MeshStandardMaterial({ color: 0xf1f5e8, roughness: 0.85 });
+      const foams = new THREE.InstancedMesh(foamGeo, foamMat, 28);
+      const d = this._dummy;
+      for (let i = 0; i < 28; i++) {
+        const [x, z] = pickPos(15);
+        const s = 0.7 + rng() * 0.9;
+        d.position.set(x, seafloorY(x, z) + 0.3, z);
+        d.rotation.set(0, rng() * TAU, 0);
+        d.scale.set(s, s, s);
+        d.updateMatrix();
+        foams.setMatrixAt(i, d.matrix);
+      }
+      foams.instanceMatrix.needsUpdate = true;
+      this.biomeGroup.add(foams);
+    }
+  }
+
+  // ---------------- boyutlandırma ----------------
   resize(W, H, DPR) {
-    this.W = W; this.H = H; this.DPR = DPR;
-    this.canvas.width = Math.floor(W * DPR);
-    this.canvas.height = Math.floor(H * DPR);
-    this._bgKey = ""; this._vigKey = "";
+    this.W = Math.max(1, W);
+    this.H = Math.max(1, H);
+    this.DPR = Math.min(DPR || 1, 2);
+
+    this.renderer.setPixelRatio(this.DPR);
+    this.renderer.setSize(this.W, this.H, false);
+
+    this.camera.aspect = this.W / this.H;
+    this.camera.updateProjectionMatrix();
+    this._lastViewOffY = null;
+
+    this.overlay.width = Math.floor(this.W * this.DPR);
+    this.overlay.height = Math.floor(this.H * this.DPR);
+  }
+
+  /** Ekran (clientX, clientY) koordinatını yüzme düzlemindeki oyun (x, y) koordinatına çevirir. */
+  screenToWorld(clientX, clientY) {
+    this._ndc.set((clientX / this.W) * 2 - 1, -(clientY / this.H) * 2 + 1);
+    this._raycaster.setFromCamera(this._ndc, this.camera);
+    if (this._raycaster.ray.intersectPlane(this._swimPlane, this._hitPt)) {
+      return { x: this._hitPt.x / SCALE, y: this._hitPt.z / SCALE };
+    }
+    return null;
   }
 
   /** Dünya animasyonları (dt tabanlı → FPS'den bağımsız). */
   tick(dt) {
-    const half = this.cfg.settings.worldSize / 2;
+    this._time += dt;
+    // Ortam baloncukları yukarı süzülür
     for (const b of this.bubbles) {
-      b.y -= b.s * dt;
-      if (b.y < -half) b.y = half;
+      b.y += b.speed * dt;
+      if (b.y > 14) b.y = 0.3;
+    }
+    // Akıntı şeritleri akar
+    for (const mat of this._currentMats) {
+      mat.map.offset.x -= dt * 1.45;
     }
   }
 
-  // ---------------- biyom dekoru ----------------
-  setBiome(b) {
-    this.decorBiome = b.id;
-    const rng = mulberry32(9001 + b.id * 131), R = this.cfg.settings.worldSize * 0.46;
-    const items = [], far = [];
-    const P = (arr, type, n, o = {}) => {
-      for (let i = 0; i < n; i++) {
-        arr.push({
-          type, x: (rng() * 2 - 1) * R, y: (rng() * 2 - 1) * R,
-          s: o.s ? o.s[0] + rng() * (o.s[1] - o.s[0]) : 30,
-          ph: rng() * TAU, rot: (rng() - 0.5) * 0.8,
-          hue: o.hue ? o.hue(rng) : 0, col: b.sand
-        });
-      }
-    };
-    const coralHue = r => (r() < 0.5 ? 320 + r() * 40 : 12 + r() * 28);
-    const greenHue = r => 90 + r() * 60;
-    const glowHue = r => 170 + r() * 140;
-    switch (b.decor) {
-      case "reef":
-        P(items, "sandPatch", 14, { s: [60, 140] }); P(items, "seagrass", 34, { s: [22, 42], hue: greenHue });
-        P(items, "rock", 12, { s: [18, 34] }); P(items, "coralFan", 16, { s: [30, 56], hue: coralHue });
-        P(items, "coralBranch", 30, { s: [26, 54], hue: coralHue }); P(items, "anemone", 14, { s: [26, 44], hue: coralHue });
-        P(items, "starfish", 12, { s: [18, 30] });
-        P(far, "hill", 9, { s: [200, 380] }); far.p = 0.5;
-        break;
-      case "kelp":
-        P(items, "sandPatch", 8, { s: [60, 120] }); P(items, "seagrass", 26, { s: [26, 46], hue: greenHue });
-        P(items, "rock", 8, { s: [18, 34] }); P(items, "kelp", 56, { s: [110, 250], hue: r => 100 + r() * 50 });
-        P(far, "kelpSil", 22, { s: [200, 380] }); far.p = 0.5;
-        break;
-      case "wreck":
-        P(items, "sandPatch", 10, { s: [60, 130] }); P(items, "rock", 12, { s: [18, 36] });
-        P(items, "wreckRibs", 9, { s: [90, 170] }); P(items, "anchor", 7, { s: [30, 50] });
-        P(items, "crate", 16, { s: [16, 28] }); P(items, "seagrass", 10, { s: [22, 36], hue: greenHue });
-        P(far, "shipSil", 6, { s: [260, 420] }); far.p = 0.5;
-        break;
-      case "deep":
-        P(items, "sandPatch", 8, { s: [60, 120] }); P(items, "rock", 14, { s: [20, 38] });
-        P(items, "crystal", 12, { s: [34, 60], hue: r => 250 + r() * 50 }); P(items, "tubeWorm", 26, { s: [30, 54], hue: glowHue });
-        P(items, "jelly", 16, { s: [26, 48], hue: glowHue }); P(items, "glowDot", 80, { s: [1.5, 3.5], hue: glowHue });
-        P(far, "glowDot", 110, { s: [1.2, 3], hue: glowHue }); far.p = 0.3;
-        break;
-      case "plastic":
-        P(items, "sandPatch", 6, { s: [60, 120] }); P(items, "rock", 6, { s: [18, 32] });
-        P(items, "foam", 22, { s: [14, 26] }); P(items, "ring6", 12, { s: [30, 46] });
-        P(items, "net", 7, { s: [80, 150] }); P(items, "bag", 20, { s: [26, 48] }); P(items, "bottleSil", 18, { s: [14, 22] });
-        P(far, "plasticMass", 5, { s: [260, 420] }); P(far, "bagSil", 14, { s: [60, 120] }); far.p = 0.5;
-        break;
-      default: break;
-    }
-    this.decor = items; this.far = far;
-  }
-
-  // ---------------- çöp sprite önbelleği ----------------
-  getTrashSprite(def, golden) {
-    const key = def.id + (golden ? "*" : "");
-    let s = this.sprites.get(key);
-    if (s) return s;
-    const SS = 2, r = def.radius, half = Math.ceil(r * 1.15) + (golden ? 18 : 4), size = half * 2 * SS;
-    const make = () => { const cv = document.createElement("canvas"); cv.width = cv.height = size; return cv; };
-    const draw = cv => { const c = cv.getContext("2d"); c.scale(SS, SS); c.translate(half, half); (SHAPES[def.shape] || SHAPES.dot)(c, r, def.color); return c; };
-    let cv = make();
-    if (!golden) {
-      draw(cv);
-    } else {
-      const tmp = make(), tc = draw(tmp);
-      tc.setTransform(1, 0, 0, 1, 0, 0);
-      tc.globalCompositeOperation = "source-atop"; tc.fillStyle = "rgba(255,200,70,0.62)"; tc.fillRect(0, 0, size, size);
-      const c = cv.getContext("2d");
-      c.shadowColor = "#ffd166"; c.shadowBlur = 14 * SS;
-      c.drawImage(tmp, 0, 0); c.drawImage(tmp, 0, 0);
-    }
-    s = { cv, half };
-    this.sprites.set(key, s);
-    return s;
-  }
-
-  // ---------------- ana çizim ----------------
+  // ---------------- ana 3D + 2D overlay çizimi ----------------
   render(f) {
-    const c = this.ctx, v = f.view, b = f.biome, t = f.time, W = this.W, H = this.H;
-    c.setTransform(this.DPR, 0, 0, this.DPR, 0, 0);
+    const v = f.view, b = f.biome, t = f.time;
     if (this.decorBiome !== b.id) this.setBiome(b);
 
-    // gradyan (önbellekli)
-    const bgKey = b.id + "|" + H;
-    if (this._bgKey !== bgKey) {
-      this._bg = c.createLinearGradient(0, 0, 0, H);
-      this._bg.addColorStop(0, b.bgTop); this._bg.addColorStop(1, b.bgBot);
-      this._bgKey = bgKey;
+    // 1. Kamera güncellemesi (yumuşak 3D yarı üstten / izometrik takip + dash/akıntı zoom-out)
+    const aspect = this.W / Math.max(1, this.H);
+    const portraitBoost = aspect < 1 ? Math.min(1.42, Math.pow(1 / aspect, 0.4)) : 1.0;
+    const zoomScale = portraitBoost / Math.max(0.55, v.zoom || 1);
+
+    const camTargetX = v.camX * SCALE;
+    const camTargetZ = v.camY * SCALE;
+    this.camera.position.set(camTargetX, 44 * zoomScale, camTargetZ + 30 * zoomScale);
+    this.camera.lookAt(camTargetX, SWIM_Y * 0.65, camTargetZ);
+
+    // Üst/alt HUD arasındaki boşluğu ortala (setViewOffset)
+    const offY = Math.round(this.H * 0.5 - (v.cy || this.H * 0.5));
+    if (this._lastViewOffY !== offY) {
+      this._lastViewOffY = offY;
+      if (Math.abs(offY) > 1) this.camera.setViewOffset(this.W, this.H, 0, offY, this.W, this.H);
+      else this.camera.clearViewOffset();
     }
-    c.fillStyle = this._bg; c.fillRect(0, 0, W, H);
+    this.camera.updateMatrixWorld();
 
-    // ışık huzmeleri
-    if (b.rays > 0) {
-      c.save(); c.globalAlpha = b.rays; c.fillStyle = "#a8f5ff";
-      for (let i = 0; i < 4; i++) {
-        const x = W * (0.15 + i * 0.24) + Math.sin(t * 0.4 + i) * 35;
-        c.beginPath(); c.moveTo(x - 45, 0); c.lineTo(x + 45, 0); c.lineTo(x + 130, H); c.lineTo(x - 10, H); c.closePath(); c.fill();
-      }
-      c.restore();
+    // 2. İstasyon animasyonları
+    this.stationRing.rotation.y = t * 0.25;
+    this.recycleEmblem.rotation.y = t * 0.85;
+    this.recycleEmblem.position.y = 7.2 + Math.sin(t * 2.0) * 0.45;
+
+    // 3. Biyom sallanma & süzülme animasyonları
+    for (const s of this._swayItems) {
+      s.obj.rotation.z = s.baseZ + Math.sin(t * 1.45 + s.ph) * s.amp;
     }
-
-    const z = v.zoom;
-    const hw = v.cx / z + 120, hwR = (W - v.cx) / z + 120, hh = v.cy / z + 120, hhB = (H - v.cy) / z + 120;
-
-    // uzak katman (parallax)
-    if (this.far.length) {
-      const p = this.far.p || 0.5, fx = v.camX * p, fy = v.camY * p;
-      c.save(); c.translate(v.cx, v.cy); c.scale(z, z); c.translate(-fx, -fy);
-      for (const d of this.far) {
-        const m = d.s * 1.5;
-        if (d.x < fx - hw - m || d.x > fx + hwR + m || d.y < fy - hh - m || d.y > fy + hhB + m) continue;
-        DECOR[d.type](c, d, t);
-      }
-      c.restore();
-    }
-
-    // dünya
-    c.save();
-    c.translate(v.cx, v.cy); c.scale(z, z); c.translate(-v.camX, -v.camY);
-    const L = v.camX - hw, Rr = v.camX + hwR, T = v.camY - hh, B = v.camY + hhB;
-
-    for (const cu of f.currents) this._drawCurrent(c, cu, t);
-    this._drawStation(c, f.station, b, t);
-
-    for (const d of this.decor) {
-      const m = d.s * 2.2;
-      if (d.x < L - m || d.x > Rr + m || d.y < T - m || d.y > B + m) continue;
-      DECOR[d.type](c, d, t);
+    for (const fl of this._floatItems) {
+      fl.obj.position.y = fl.baseY + Math.sin(t * 1.2 + fl.ph) * fl.amp;
+      fl.obj.rotation.y += 0.008 * fl.rotSpeed;
     }
 
-    // ortam baloncukları
-    c.strokeStyle = "rgba(200,248,255,0.28)"; c.lineWidth = 1;
-    for (const bub of this.bubbles) {
-      if (bub.x < L || bub.x > Rr || bub.y < T || bub.y > B) continue;
-      c.beginPath(); c.arc(bub.x + Math.sin(t + bub.w) * 10, bub.y, bub.r, 0, TAU); c.stroke();
+    // 4. Ortam baloncukları InstancedMesh
+    const d = this._dummy;
+    for (let i = 0; i < this.bubbles.length; i++) {
+      const bub = this.bubbles[i];
+      d.position.set(bub.x + Math.sin(t * 1.3 + bub.w) * 0.55, bub.y, bub.z + Math.cos(t + bub.w) * 0.4);
+      d.rotation.set(0, 0, 0);
+      d.scale.setScalar(bub.r);
+      d.updateMatrix();
+      this.bubbleMesh.setMatrixAt(i, d.matrix);
     }
+    this.bubbleMesh.instanceMatrix.needsUpdate = true;
 
-    // çöpler
-    for (const tr of f.trashes) {
-      const r = tr.def.radius;
-      if (tr.x < L - r || tr.x > Rr + r || tr.y < T - r - 20 || tr.y > B + r) continue;
-      this._drawTrash(c, tr, t, f.playerTier);
-    }
+    // 5. Oyuncu balığı + dash halkası + yön göstergesi
+    const p = f.player;
+    const pr3 = f.playerRadius * SCALE;
+    const px3 = p.x * SCALE, pz3 = p.y * SCALE;
+    const bobP = Math.sin(t * 3.2) * 0.22;
+    const pm = this.playerModel;
+    pm.root.position.set(px3, SWIM_Y + bobP, pz3);
+    pm.root.rotation.y = -p.angle;
+    pm.root.scale.setScalar(pr3);
 
-    // yardımcılar
-    for (const h of f.helpers) {
-      if (h.x < L - 40 || h.x > Rr + 40 || h.y < T - 40 || h.y > B + 40) continue;
-      this._drawHelper(c, h);
-    }
+    // Kuyruk ve yan yüzgeç sallanması
+    const wag = Math.sin(p.tailPhase);
+    pm.tailPivot.rotation.y = wag * 0.52;
+    pm.finL.rotation.y = 0.25 + wag * 0.28;
+    pm.finR.rotation.y = -0.25 - wag * 0.28;
+    pm.finL.rotation.z = Math.sin(p.tailPhase * 0.7) * 0.2;
+    pm.finR.rotation.z = -Math.sin(p.tailPhase * 0.7) * 0.2;
 
-    // oyuncu + yön göstergesi
-    if (f.fx && f.fx.active) this._drawDirection(c, f, t);
-    if (f.player.dashTimer > 0) {
-      c.strokeStyle = "rgba(190,246,255,0.55)"; c.lineWidth = 3;
-      c.beginPath(); c.arc(f.player.x, f.player.y, f.playerRadius * 1.5, 0, TAU); c.stroke();
-    }
-    this.drawFish(c, f.player.x, f.player.y, f.player.angle, f.playerRadius, "#ffb703", f.player.tailPhase);
-
-    // parçacıklar
-    for (const p of f.particles) {
-      c.globalAlpha = Math.max(0, Math.min(1, p.life * 2));
-      c.fillStyle = p.color; c.beginPath(); c.arc(p.x, p.y, p.r, 0, TAU); c.fill();
-    }
-    c.globalAlpha = 1;
-
-    // kazanç yazıları
-    c.font = "800 13px sans-serif"; c.textAlign = "center"; c.lineJoin = "round"; c.lineWidth = 3; c.strokeStyle = "rgba(0,20,30,0.6)";
-    for (const fl of f.floats) {
-      c.globalAlpha = Math.max(0, Math.min(1, fl.life));
-      c.strokeText(fl.text, fl.x, fl.y); c.fillStyle = fl.color; c.fillText(fl.text, fl.x, fl.y);
-    }
-    c.globalAlpha = 1;
-    c.restore();
-
-    // ekran katmanları
-    if (b.fogAlpha > 0) { c.globalAlpha = b.fogAlpha; c.fillStyle = b.fog; c.fillRect(0, 0, W, H); c.globalAlpha = 1; }
-    if (b.vignette > 0) {
-      const key = W + "x" + H + "|" + b.vignette;
-      if (this._vigKey !== key) {
-        const g = c.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.hypot(W, H) * 0.6);
-        g.addColorStop(0, "rgba(0,5,15,0)"); g.addColorStop(1, `rgba(0,5,15,${b.vignette})`);
-        this._vig = g; this._vigKey = key;
-      }
-      c.fillStyle = this._vig; c.fillRect(0, 0, W, H);
-    }
-    if (f.touch && f.touch.active) this._drawJoystick(c, f.touch, f.joyRadius);
-  }
-
-  _drawCurrent(c, cu, t) {
-    c.save(); c.translate(cu.x, cu.y); c.rotate(Math.atan2(cu.dy, cu.dx));
-    c.fillStyle = "rgba(110,235,255,0.09)";
-    c.beginPath(); c.roundRect(0, -cu.width / 2, cu.len, cu.width, 40); c.fill();
-    c.strokeStyle = "rgba(170,248,255,0.28)"; c.lineWidth = 2; c.setLineDash([28, 36]); c.lineDashOffset = -t * 180;
-    c.beginPath(); c.moveTo(0, -cu.width * 0.22); c.lineTo(cu.len, -cu.width * 0.22); c.moveTo(0, cu.width * 0.22); c.lineTo(cu.len, cu.width * 0.22); c.stroke();
-    c.setLineDash([]); c.restore();
-  }
-
-  // Mercan Geri Dönüşüm İstasyonu: 3 renkli kutu + dönen ♻ + parlayan halka
-  _drawStation(c, st, b, t) {
-    c.save(); c.translate(st.x, st.y);
-    const pulse = 0.5 + 0.5 * Math.sin(t * 1.6);
-    c.fillStyle = rgba(b.accent, 0.05 + 0.04 * pulse); circle(c, 0, 0, st.radius); c.fill();
-    c.strokeStyle = rgba(b.accent, 0.35); c.lineWidth = 2; c.setLineDash([10, 14]); c.lineDashOffset = -t * 20;
-    circle(c, 0, 0, st.radius); c.stroke(); c.setLineDash([]);
-    // taş platform
-    c.fillStyle = "rgba(20,70,84,0.85)"; c.beginPath(); c.ellipse(0, 18, 74, 30, 0, 0, TAU); c.fill();
-    c.strokeStyle = rgba(b.accent, 0.7); c.lineWidth = 2; c.stroke();
-    // kutular
-    [[-38, "#3b82f6"], [0, "#22c55e"], [38, "#facc15"]].forEach(([x, col], i) => {
-      const y = i === 1 ? -4 : 2;
-      rr(c, x - 14, y - 22, 28, 34, 5); c.fillStyle = col; c.fill(); outline(c);
-      rr(c, x - 16, y - 26, 32, 8, 3); c.fillStyle = darken(col, 0.3); c.fill(); outline(c);
-      this._recycleIcon(c, x, y - 5, 7, 0, "rgba(255,255,255,0.9)");
-    });
-    // mercan süsleri
-    [[-62, 10, 320], [62, 12, 20], [-50, 30, 345], [54, 30, 330]].forEach(([x, y, h]) => {
-      c.fillStyle = `hsla(${h},70%,62%,0.8)`; circle(c, x, y, 6); c.fill(); circle(c, x + 5, y - 6, 4); c.fill();
-    });
-    // dönen büyük ♻
-    c.shadowColor = b.accent; c.shadowBlur = 12 + 6 * pulse;
-    this._recycleIcon(c, 0, -62, 16, t * 0.6, b.accent);
-    c.restore();
-  }
-
-  _recycleIcon(c, x, y, r, rot, col) {
-    c.save(); c.strokeStyle = col; c.fillStyle = col; c.lineWidth = Math.max(1.6, r * 0.22); c.lineCap = "round";
-    for (let i = 0; i < 3; i++) {
-      const a0 = rot + (i * TAU) / 3, a1 = a0 + (TAU / 3) * 0.7;
-      c.beginPath(); c.arc(x, y, r, a0, a1); c.stroke();
-      const px = x + Math.cos(a1) * r, py = y + Math.sin(a1) * r, tx = -Math.sin(a1), ty = Math.cos(a1), nx = Math.cos(a1), ny = Math.sin(a1);
-      c.beginPath(); c.moveTo(px + tx * r * 0.5, py + ty * r * 0.5); c.lineTo(px + nx * r * 0.32, py + ny * r * 0.32); c.lineTo(px - nx * r * 0.32, py - ny * r * 0.32); c.closePath(); c.fill();
-    }
-    c.restore();
-  }
-
-  _drawTrash(c, tr, t, playerTier) {
-    const spr = this.getTrashSprite(tr.def, tr.golden), r = tr.def.radius;
-    const y = tr.y + Math.sin(t * 2.2 + tr.bob) * 3;
-    c.save(); c.translate(tr.x, y); c.rotate(tr.rot);
-    c.drawImage(spr.cv, -spr.half, -spr.half, spr.half * 2, spr.half * 2);
-    if (tr.def.tier > playerTier) {
-      c.rotate(-tr.rot);
-      c.fillStyle = tr.lockFlash > 0 ? "#ff595e" : "rgba(0,0,0,0.58)";
-      c.beginPath(); c.roundRect(-18, -r - 20, 36, 15, 6); c.fill();
-      c.fillStyle = "#fff"; c.font = "bold 9px sans-serif"; c.textAlign = "center";
-      c.fillText("🔒T" + tr.def.tier, 0, -r - 9);
-    }
-    c.restore();
-  }
-
-  // ---------------- balık ve dostlar ----------------
-  drawFish(c, x, y, angle, r, color, phase) {
-    c.save(); c.translate(x, y); c.rotate(angle);
-    c.fillStyle = "rgba(0,15,28,0.28)"; c.beginPath(); c.ellipse(-2, 8, r * 1.15, r * 0.6, 0, 0, TAU); c.fill();
-    const wag = Math.sin(phase) * r * 0.35;
-    c.fillStyle = "#ff9f1c"; c.beginPath(); c.moveTo(-r * 0.85, 0); c.lineTo(-r * 1.65, -r * 0.65 + wag); c.lineTo(-r * 1.65, r * 0.65 + wag); c.closePath(); c.fill();
-    c.fillStyle = "#ffbf69"; c.beginPath(); c.ellipse(0, r * 0.55, r * 0.38, r * 0.2, 0.5, 0, TAU); c.fill();
-    const g = c.createLinearGradient(0, -r, 0, r); g.addColorStop(0, color); g.addColorStop(1, "#e76f51");
-    c.fillStyle = g; c.beginPath(); c.ellipse(0, 0, r * 1.15, r * 0.78, 0, 0, TAU); c.fill();
-    c.fillStyle = "#fff"; circle(c, r * 0.48, -r * 0.2, r * 0.24); c.fill();
-    c.fillStyle = "#082032"; circle(c, r * 0.54, -r * 0.2, r * 0.12); c.fill();
-    c.fillStyle = "#fff"; circle(c, r * 0.58, -r * 0.24, r * 0.045); c.fill();
-    c.restore();
-  }
-
-  _drawHelper(c, h) {
-    const r = h.def.radius, col = h.def.color;
-    if (h.def.sprite === "crab") {
-      c.save(); c.translate(h.x, h.y); c.rotate(h.angle);
-      c.strokeStyle = darken(col, 0.3); c.lineWidth = r * 0.14; c.lineCap = "round";
-      for (let i = -1; i <= 1; i += 2) for (let k = 0; k < 3; k++) {
-        const sw = Math.sin(h.phase + k * 1.3 + i) * r * 0.18;
-        c.beginPath(); c.moveTo(-r * 0.2 + k * r * 0.3 - r * 0.3, i * r * 0.4); c.lineTo(-r * 0.2 + k * r * 0.3 - r * 0.3 + sw, i * r * 0.95); c.stroke();
-      }
-      c.fillStyle = col; c.beginPath(); c.ellipse(0, 0, r * 0.9, r * 0.7, 0, 0, TAU); c.fill();
-      [-1, 1].forEach(i => { c.beginPath(); c.arc(r * 0.95, i * r * 0.55, r * 0.34, 0, TAU); c.fill(); c.fillStyle = darken(col, 0.3); c.beginPath(); c.moveTo(r * 1.3, i * r * 0.55); c.lineTo(r * 0.95, i * r * 0.4); c.lineTo(r * 0.95, i * r * 0.7); c.fill(); c.fillStyle = col; });
-      c.fillStyle = "#fff"; circle(c, r * 0.55, -r * 0.22, r * 0.17); c.fill(); circle(c, r * 0.55, r * 0.22, r * 0.17); c.fill();
-      c.fillStyle = "#082032"; circle(c, r * 0.6, -r * 0.22, r * 0.08); c.fill(); circle(c, r * 0.6, r * 0.22, r * 0.08); c.fill();
-      c.restore();
-    } else if (h.def.sprite === "manta") {
-      c.save(); c.translate(h.x, h.y); c.rotate(h.angle);
-      const fl = Math.sin(h.phase * 0.7) * r * 0.45;
-      c.fillStyle = col; c.beginPath(); c.moveTo(r * 1.1, 0);
-      c.quadraticCurveTo(r * 0.2, -r * 0.6, -r * 0.25, -r * 1.6 + fl); c.quadraticCurveTo(-r * 0.3, -r * 0.4, -r * 0.7, 0);
-      c.quadraticCurveTo(-r * 0.3, r * 0.4, -r * 0.25, r * 1.6 - fl); c.quadraticCurveTo(r * 0.2, r * 0.6, r * 1.1, 0); c.fill();
-      c.strokeStyle = darken(col, 0.3); c.lineWidth = 2; c.beginPath(); c.moveTo(-r * 0.7, 0); c.lineTo(-r * 1.8, Math.sin(h.phase) * r * 0.2); c.stroke();
-      c.fillStyle = "#fff"; circle(c, r * 0.7, -r * 0.22, r * 0.12); c.fill(); circle(c, r * 0.7, r * 0.22, r * 0.12); c.fill();
-      c.fillStyle = "#082032"; circle(c, r * 0.74, -r * 0.22, r * 0.06); c.fill(); circle(c, r * 0.74, r * 0.22, r * 0.06); c.fill();
-      c.restore();
-    } else if (h.def.sprite === "turtle") {
-      c.save(); c.translate(h.x, h.y); c.rotate(h.angle);
-      c.fillStyle = darken(col, 0.15);
-      [[0.5, -1], [0.5, 1], [-0.5, -1], [-0.5, 1]].forEach(([x, s], i) => {
-        c.save(); c.translate(r * x, s * r * 0.7); c.rotate(s * (0.6 + Math.sin(h.phase * 0.6 + i) * 0.3)); c.beginPath(); c.ellipse(0, 0, r * 0.5, r * 0.2, 0, 0, TAU); c.fill(); c.restore();
-      });
-      circle(c, r * 1.05, 0, r * 0.3); c.fill();
-      c.fillStyle = "#082032"; circle(c, r * 1.15, -r * 0.1, r * 0.06); c.fill(); circle(c, r * 1.15, r * 0.1, r * 0.06); c.fill();
-      c.fillStyle = col; c.beginPath(); c.ellipse(0, 0, r * 0.95, r * 0.75, 0, 0, TAU); c.fill();
-      c.strokeStyle = darken(col, 0.4); c.lineWidth = 1.4; c.beginPath(); c.ellipse(0, 0, r * 0.6, r * 0.45, 0, 0, TAU); c.stroke();
-      c.beginPath(); c.moveTo(-r * 0.6, 0); c.lineTo(r * 0.6, 0); c.moveTo(0, -r * 0.45); c.lineTo(0, r * 0.45); c.stroke();
-      c.restore();
+    if (p.dashTimer > 0) {
+      this.dashRing.visible = true;
+      const pulse = 1 + Math.sin(t * 28) * 0.12;
+      this.dashRing.scale.setScalar(pulse);
     } else {
-      this.drawFish(c, h.x, h.y, h.angle, r, col, h.phase);
+      this.dashRing.visible = false;
     }
+
+    // 3D Yön göstergesi
+    if (f.fx && f.fx.active) {
+      this.dirGroup.visible = true;
+      const dirAng = Math.atan2(f.fx.dy, f.fx.dx);
+      const k = 0.35 + 0.65 * f.fx.f;
+      this.dirGroup.position.set(px3, SWIM_Y, pz3);
+      this.dirGroup.rotation.y = -dirAng;
+      const arcR = pr3 * 1.45 + 0.6;
+      this.dirArc.scale.setScalar(arcR);
+      for (let i = 0; i < 3; i++) {
+        const ph = (t * 1.7 + i / 3) % 1;
+        const dist = pr3 * 1.55 + 1.4 + ph * 5.0 * k;
+        this.dirDots[i].position.set(dist, 0, 0);
+        this.dirDots[i].scale.setScalar(Math.max(0.15, (1 - ph * 0.65) * 1.1));
+        this.dirDots[i].material.opacity = (1 - ph) * 0.65;
+      }
+    } else {
+      this.dirGroup.visible = false;
+    }
+
+    // 6. Gölge sayacı (oyuncu + dostlar + yakın çöpler)
+    let shIdx = 0;
+    const pushShadow = (x3, z3, r3) => {
+      if (shIdx >= this._maxShadows) return;
+      d.position.set(x3, seafloorY(x3, z3) + 0.14, z3);
+      d.rotation.set(0, 0, 0);
+      d.scale.set(r3, 1, r3);
+      d.updateMatrix();
+      this.shadowMesh.setMatrixAt(shIdx++, d.matrix);
+    };
+    pushShadow(px3, pz3, pr3 * 1.15);
+
+    // 7. Yardımcı dostlar (model havuzunu senkronize et)
+    const activeHelpers = new Set(f.helpers);
+    for (const [h, model] of this._helperModels) {
+      if (!activeHelpers.has(h)) {
+        this.helperGroup.remove(model.root);
+        this._disposeObject(model.root);
+        this._helperModels.delete(h);
+      }
+    }
+    for (const h of f.helpers) {
+      let m = this._helperModels.get(h);
+      if (!m) {
+        if (h.def.sprite === "crab") m = createCrabModel(h.def.color);
+        else if (h.def.sprite === "manta") m = createMantaModel(h.def.color);
+        else if (h.def.sprite === "turtle") m = createTurtleModel(h.def.color);
+        else m = createCuteFishModel(h.def.color, shadeColor(h.def.color, 0.78), null);
+        this.helperGroup.add(m.root);
+        this._helperModels.set(h, m);
+      }
+      const hx3 = h.x * SCALE, hz3 = h.y * SCALE, hr3 = h.def.radius * SCALE;
+      m.root.position.set(hx3, SWIM_Y + Math.sin(h.phase * 0.5) * 0.25, hz3);
+      m.root.rotation.y = -h.angle;
+      m.root.scale.setScalar(hr3 * 1.08);
+      pushShadow(hx3, hz3, hr3 * 1.1);
+
+      if (m.kind === "crab") {
+        const sw = Math.sin(h.phase);
+        m.clawL.rotation.y = sw * 0.28;
+        m.clawR.rotation.y = -sw * 0.28;
+        for (const l of m.legs) l.mesh.rotation.z = Math.sin(h.phase * 1.5 + l.idx) * 0.35 * l.side;
+      } else if (m.kind === "manta") {
+        const fl = Math.sin(h.phase * 0.75) * 0.45;
+        m.wingL.rotation.x = fl;
+        m.wingR.rotation.x = -fl;
+        m.tailPivot.rotation.y = Math.sin(h.phase) * 0.35;
+      } else if (m.kind === "turtle") {
+        for (const fl of m.flippers) fl.mesh.rotation.y = fl.side * (0.4 + Math.sin(h.phase * 0.65 + fl.idx) * 0.45);
+      } else {
+        const w = Math.sin(h.phase);
+        m.tailPivot.rotation.y = w * 0.55;
+        m.finL.rotation.y = 0.25 + w * 0.25;
+        m.finR.rotation.y = -0.25 - w * 0.25;
+      }
+    }
+
+    // 8. 280+ Çöp InstancedMesh güncellemesi
+    for (const pool of this.trashPools.values()) { pool.nCount = 0; pool.gCount = 0; }
+    const cullDistSq = (115 * zoomScale) ** 2;
+
+    for (let i = 0; i < f.trashes.length; i++) {
+      const tr = f.trashes[i];
+      const pool = this.trashPools.get(tr.def.id);
+      if (!pool) continue;
+
+      const tx3 = tr.x * SCALE, tz3 = tr.y * SCALE;
+      const dx = tx3 - camTargetX, dz = tz3 - camTargetZ;
+      if (dx * dx + dz * dz > cullDistSq) continue;
+
+      const r3 = tr.def.radius * SCALE * (tr.def.tier === 1 ? 1.18 : 1.05);
+      const ty3 = SWIM_Y - 0.35 + Math.sin(t * 2.2 + tr.bob) * 0.34;
+      d.position.set(tx3, ty3, tz3);
+      d.rotation.set(Math.sin(t * 1.3 + tr.bob) * 0.16, tr.rot + t * (tr.golden ? 0.9 : 0.22), Math.cos(t * 1.1 + tr.bob) * 0.14);
+      d.scale.setScalar(r3);
+      d.updateMatrix();
+
+      if (tr.golden && pool.gCount < 48) {
+        pool.golden.setMatrixAt(pool.gCount++, d.matrix);
+      } else if (pool.nCount < pool.normal.instanceMatrix.count) {
+        pool.normal.setMatrixAt(pool.nCount++, d.matrix);
+      }
+      if (tr.def.tier >= 2 || shIdx < 220) pushShadow(tx3, tz3, r3 * 0.95);
+    }
+
+    for (const pool of this.trashPools.values()) {
+      pool.normal.count = pool.nCount;
+      pool.normal.instanceMatrix.needsUpdate = true;
+      pool.golden.count = pool.gCount;
+      pool.golden.instanceMatrix.needsUpdate = true;
+    }
+
+    // Gölgeleri commit et
+    this.shadowMesh.count = shIdx;
+    this.shadowMesh.instanceMatrix.needsUpdate = true;
+
+    // 9. Parçacıklar InstancedMesh
+    let pCount = 0;
+    for (let i = 0; i < f.particles.length && pCount < this._maxParticles; i++) {
+      const pt = f.particles[i];
+      const lifeRatio = Math.max(0.05, Math.min(1, pt.life * 2.2));
+      d.position.set(pt.x * SCALE, SWIM_Y + (1 - lifeRatio) * 1.6, pt.y * SCALE);
+      d.rotation.set(0, 0, 0);
+      d.scale.setScalar(pt.r * SCALE * 1.15 * lifeRatio);
+      d.updateMatrix();
+      this.particleMesh.setMatrixAt(pCount, d.matrix);
+      this._color.set(pt.color);
+      this.particleMesh.setColorAt(pCount, this._color);
+      pCount++;
+    }
+    this.particleMesh.count = pCount;
+    this.particleMesh.instanceMatrix.needsUpdate = true;
+    if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+
+    // 10. DOĞRUDAN WebGL RENDER (iOS Safari güvenli: composer / bloom YOK)
+    this.renderer.render(this.scene, this.camera);
+
+    // 11. 2D Overlay çizimi (uçan +kabuk, 🔒T rozetleri, dokunmatik joystick)
+    this._renderOverlay(f, camTargetX, camTargetZ, cullDistSq);
   }
 
-  // Dokunmatik/fare yön göstergesi: balığın önünde baloncuk dizisi + halka yayı
-  _drawDirection(c, f, t) {
-    const fx = f.fx, p = f.player, pr = f.playerRadius, a = Math.atan2(fx.dy, fx.dx), k = 0.35 + 0.65 * fx.f;
-    c.save(); c.translate(p.x, p.y);
-    c.strokeStyle = `rgba(190,250,255,${0.25 + 0.3 * k})`; c.lineWidth = 3; c.lineCap = "round";
-    c.beginPath(); c.arc(0, 0, pr * 1.45 + 6, a - 0.55, a + 0.55); c.stroke();
-    for (let i = 0; i < 3; i++) {
-      const ph = (t * 1.6 + i / 3) % 1, d = pr * 1.45 + 18 + ph * 54 * k;
-      c.globalAlpha = (1 - ph) * 0.6;
-      c.strokeStyle = "rgba(210,252,255,1)"; c.lineWidth = 1.8;
-      c.beginPath(); c.arc(Math.cos(a) * d, Math.sin(a) * d, 5 - ph * 2.5, 0, TAU); c.stroke();
-    }
-    c.restore();
+  _project(x3, y3, z3) {
+    this._vec3.set(x3, y3, z3).project(this.camera);
+    if (this._vec3.z > 1) return null;
+    return {
+      x: (this._vec3.x * 0.5 + 0.5) * this.W,
+      y: (-this._vec3.y * 0.5 + 0.5) * this.H
+    };
   }
 
-  _drawJoystick(c, touch, R) {
-    const dx = touch.x - touch.ox, dy = touch.y - touch.oy, d = Math.hypot(dx, dy) || 1, m = Math.min(d, R);
-    c.save();
-    c.fillStyle = "rgba(190,250,255,0.07)"; c.strokeStyle = "rgba(190,250,255,0.35)"; c.lineWidth = 2;
-    circle(c, touch.ox, touch.oy, R); c.fill(); c.stroke();
-    c.fillStyle = "rgba(190,250,255,0.4)"; c.strokeStyle = "rgba(255,255,255,0.7)";
-    circle(c, touch.ox + (dx / d) * m, touch.oy + (dy / d) * m, 22); c.fill(); c.stroke();
-    c.restore();
+  _renderOverlay(f, camTargetX, camTargetZ, cullDistSq) {
+    const c = this.octx, W = this.W, H = this.H;
+    c.setTransform(this.DPR, 0, 0, this.DPR, 0, 0);
+    c.clearRect(0, 0, W, H);
+
+    // Kilitli yüksek tier çöp rozetleri (🔒T2..T6)
+    const ptier = f.playerTier;
+    c.font = "bold 9px sans-serif";
+    c.textAlign = "center";
+    for (let i = 0; i < f.trashes.length; i++) {
+      const tr = f.trashes[i];
+      if (tr.def.tier <= ptier) continue;
+      const tx3 = tr.x * SCALE, tz3 = tr.y * SCALE;
+      const dx = tx3 - camTargetX, dz = tz3 - camTargetZ;
+      if (dx * dx + dz * dz > cullDistSq) continue;
+      const sc = this._project(tx3, SWIM_Y + tr.def.radius * SCALE * 1.15 + 0.6, tz3);
+      if (!sc || sc.x < -30 || sc.x > W + 30 || sc.y < -30 || sc.y > H + 30) continue;
+      c.fillStyle = tr.lockFlash > 0 ? "#ff595e" : "rgba(0, 14, 24, 0.65)";
+      c.beginPath();
+      c.roundRect(sc.x - 18, sc.y - 12, 36, 15, 6);
+      c.fill();
+      c.fillStyle = "#ffffff";
+      c.fillText("🔒T" + tr.def.tier, sc.x, sc.y - 1);
+    }
+
+    // Uçan kazanç yazıları (+1, +2, ✨ +16)
+    if (f.floats.length) {
+      c.font = "800 13px sans-serif";
+      c.textAlign = "center";
+      c.lineJoin = "round";
+      c.lineWidth = 3;
+      c.strokeStyle = "rgba(0, 20, 30, 0.72)";
+      for (const fl of f.floats) {
+        const rise = (0.9 - fl.life) * 3.5;
+        const sc = this._project(fl.x * SCALE, SWIM_Y + 1.4 + rise, fl.y * SCALE);
+        if (!sc) continue;
+        c.globalAlpha = Math.max(0, Math.min(1, fl.life * 1.2));
+        c.strokeText(fl.text, sc.x, sc.y);
+        c.fillStyle = fl.color;
+        c.fillText(fl.text, sc.x, sc.y);
+      }
+      c.globalAlpha = 1;
+    }
+
+    // Dokunmatik kayan joystick
+    if (f.touch && f.touch.active) {
+      const touch = f.touch, R = f.joyRadius;
+      const dx = touch.x - touch.ox, dy = touch.y - touch.oy, d = Math.hypot(dx, dy) || 1, m = Math.min(d, R);
+      c.fillStyle = "rgba(190, 250, 255, 0.08)";
+      c.strokeStyle = "rgba(190, 250, 255, 0.42)";
+      c.lineWidth = 2;
+      c.beginPath(); c.arc(touch.ox, touch.oy, R, 0, TAU); c.fill(); c.stroke();
+      c.fillStyle = "rgba(190, 250, 255, 0.48)";
+      c.strokeStyle = "rgba(255, 255, 255, 0.8)";
+      c.beginPath(); c.arc(touch.ox + (dx / d) * m, touch.oy + (dy / d) * m, 22, 0, TAU); c.fill(); c.stroke();
+    }
   }
 }
 
