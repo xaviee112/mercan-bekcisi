@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Mercan Bekçisi — Derin Okyanus</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='13'%3E%F0%9F%90%A0%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+
+<canvas id="game"></canvas>
+
+<!-- ÜST HUD -->
+<header class="hud-top" id="hudTop">
+  <div class="hud-card stats-row">
+    <div class="currency-col">
+      <div class="currency">🐚 <span id="shells">0</span></div>
+      <div class="pearl" id="pearlWrap" hidden>🦪 <span id="pearls">0</span> İnci (+<span id="pearlBonus">0</span>%)</div>
+    </div>
+    <div class="biome-wrap">
+      <div class="biome-head">
+        <span id="biomeName">Mercan Koyu</span>
+        <span id="biomePct">%0</span>
+      </div>
+      <div class="progress-bg"><div class="progress-fill" id="biomeBar"></div></div>
+      <div class="sub-meta" id="subMeta">Tier 1 • 0 / 150 atık</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button class="icon-btn" id="audioBtn" title="Ses" aria-label="Ses">🔊</button>
+    <button class="icon-btn" id="resetBtn" title="Kaydı Sıfırla" aria-label="Kaydı sıfırla">↺</button>
+  </div>
+</header>
+
+<!-- KOMBO + BİLDİRİM (üst HUD'ın hemen altında akar, asla üst üste binmez) -->
+<div class="notice-stack" id="noticeStack">
+  <div class="combo-badge" id="comboBadge">x1.0 KOMBO</div>
+  <div class="toast" id="toast"></div>
+</div>
+
+<!-- ALT HUD -->
+<footer class="hud-bottom" id="hudBottom">
+  <div class="dash-row">
+    <button class="dash-btn" id="dashBtn" aria-label="Dash">⚡ Dash</button>
+    <div class="dash-bar-bg"><div class="dash-bar-fill" id="dashBar"></div></div>
+    <button class="tab-btn" id="toggleShopBtn">Gizle ▾</button>
+  </div>
+  <div class="tabs-bar" id="tabsBar">
+    <button class="tab-btn active" data-tab="upgrades">Geliştir</button>
+    <button class="tab-btn" data-tab="helpers">Dostlar</button>
+    <button class="tab-btn" data-tab="biomes">Bölgeler</button>
+  </div>
+  <div class="shop-panel" id="shopPanel"></div>
+</footer>
+
+<div class="load-error" id="loadError" hidden></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
